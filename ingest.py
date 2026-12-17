@@ -46,7 +46,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from .privacy import PiiRefused, guard_props
+from .privacy import PiiRefused, guard_label, guard_props
 from .registry import is_registered, registry_mode
 
 logger = logging.getLogger(__name__)
@@ -206,10 +206,16 @@ def _parse_ts(raw, now: datetime, skew: int, max_age: int):
     return parsed, None
 
 
-def _parse_context(raw, limit: int) -> dict:
-    """The stored ``context`` of a batch: known keys with non-empty values."""
+def _parse_context(raw, limit: int) -> tuple[dict, str | None]:
+    """``(context, pii_path)`` of a batch: known keys with non-empty values.
+
+    Every value goes through the PII guard (a phone number in
+    ``app_version`` is shown to staff on the dashboard's clients table like
+    any other value); ``pii_path`` names the first refused key, and every
+    event of the batch is then rejected with reason ``pii``.
+    """
     if raw is None:
-        return {}
+        return {}, None
     if not isinstance(raw, dict):
         raise IngestRefused("batch_context_not_object")
     context = {}
@@ -217,8 +223,13 @@ def _parse_context(raw, limit: int) -> dict:
         value = raw.get(key)
         if value in (None, "") or isinstance(value, (dict, list, bool)):
             continue
-        context[key] = _clean_id(value, limit)
-    return context
+        value = _clean_id(value, limit)
+        try:
+            context[key] = guard_label(value, path=f"context.{key}", field=key,
+                                       redactable=True)
+        except PiiRefused as exc:
+            return {}, exc.path
+    return context, None
 
 
 def resolve_source(write_key, fallback: str | None = None) -> tuple[str, bool]:
@@ -269,7 +280,7 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
     batch_source = default_source or str(analytics_settings.DEFAULT_SOURCE or "web")
     batch_anon = _clean_id(_pick(body, "anon_id", "anonId"), max_id)
     batch_session = _clean_id(_pick(body, "session_id", "sessionId"), max_id)
-    batch_context = _parse_context(body.get("context"), max_id)
+    batch_context, context_pii = _parse_context(body.get("context"), max_id)
 
     events: list[NormalizedEvent] = []
     rejections: list[Rejection] = []
@@ -295,6 +306,21 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
         name = str(name)
         if len(name) > max_name:
             rejections.append(Rejection(index, name[:max_name], "name_too_long"))
+            continue
+        # Names, page paths and sources are shown to staff verbatim (the
+        # dashboard's top-events, top-pages, unregistered and clients
+        # tables): the PII guard judges them like a prop value. The
+        # rejection does not echo a refused name back.
+        raw_source = _pick(raw, "source")
+        try:
+            guard_label(name, path="name", field="page" if kind == "page" else "name")
+            if raw_source not in (None, ""):
+                guard_label(str(raw_source), path="source", field="source")
+        except PiiRefused as exc:
+            rejections.append(Rejection(index, "", "pii", exc.path))
+            continue
+        if context_pii:
+            rejections.append(Rejection(index, name, "pii", context_pii))
             continue
 
         props = raw.get("props")
@@ -351,7 +377,7 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
                     _clean_id(_pick(raw, "session_id", "sessionId"), max_id)
                     or batch_session
                 ),
-                source=str(_pick(raw, "source") or batch_source)[:max_name],
+                source=str(raw_source or batch_source)[:max_name],
                 event_id=_clean_id(_pick(raw, "event_id", "id"), max_id),
                 unregistered=unregistered,
                 context=dict(batch_context),

@@ -88,6 +88,12 @@
   ],
   "surface": [
     {
+      "name": "guard_label",
+      "kind": "gate_function",
+      "path": "stapel_analytics.privacy.guard_label",
+      "intent": "Apply the PII mode to a label shown verbatim (an event name, a page path, a source, a context value): return it, its redaction, or raise in reject mode."
+    },
+    {
       "name": "guard_props",
       "kind": "gate_function",
       "path": "stapel_analytics.privacy.guard_props",
@@ -98,6 +104,12 @@
       "kind": "factory",
       "path": "stapel_analytics.privacy.hash_user_id",
       "intent": "The subject key of a person (sha256 of salt + user id) — the same key the frontend facade computes, so funnels join and erasure finds the rows."
+    },
+    {
+      "name": "label_looks_like_pii",
+      "kind": "predicate",
+      "path": "stapel_analytics.privacy.label_looks_like_pii",
+      "intent": "PII_GUARD applied to a label, with version strings judged as versions and '+'-prefixed page segments judged on their own; reuse it for any label a client chooses."
     },
     {
       "name": "looks_like_pii",

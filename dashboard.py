@@ -24,6 +24,8 @@ the walk for closed days with a read of that aggregate (see MODULE.md,
 from __future__ import annotations
 
 import bisect
+import functools
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -152,8 +154,13 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
     counted = 0
     reached = None
 
-    for row in iter_events(time_range=(start, end), limit=cap, reverse=True,
+    truncated = False
+    # One row past the cap is read to tell "exactly cap rows" from "more".
+    for row in iter_events(time_range=(start, end), limit=cap + 1, reverse=True,
                            page_size=page_size):
+        if scanned == cap:
+            truncated = True
+            break
         scanned += 1
         ts = row.get("ts")
         reached = ts
@@ -217,7 +224,6 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
                     if step not in first_seen or ts < first_seen[step]:
                         first_seen[step] = ts
 
-    truncated = scanned >= cap
     top_n = max(int(settings.DASHBOARD_TOP_N or 20), 1)
     tracked_total = sum(names.values()) or 0
 
@@ -320,8 +326,12 @@ def _refusals(start, end, cap):
         return [], False
     totals: Counter = Counter()
     rows = 0
-    for row in iter_events(time_range=(start, end), limit=cap, reverse=True,
+    truncated = False
+    for row in iter_events(time_range=(start, end), limit=cap + 1, reverse=True,
                            stream=stream):
+        if rows == cap:
+            truncated = True
+            break
         rows += 1
         totals[(str(row.get("source") or "-"), str(row.get("reason") or "-"))] += int(
             row.get("count") or 0
@@ -333,21 +343,53 @@ def _refusals(start, end, cap):
                 totals.items(), key=lambda kv: (-kv[1], kv[0])
             )
         ],
-        rows >= cap,
+        truncated,
     )
 
 
 def cache_key(window: str, steps, window_seconds) -> str:
+    """The cache key of one render: window, funnel, the active time zone (the
+    day buckets are local midnights) and the package version (the cached
+    object's shape)."""
     import hashlib
 
-    raw = "|".join([window, ",".join(steps or []), str(window_seconds)])
+    from django.utils import timezone
+
+    raw = "|".join([
+        window, ",".join(steps or []), str(window_seconds),
+        timezone.get_current_timezone_name(), _package_version(),
+    ])
     return "stapel_analytics:dashboard:" + hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+@functools.lru_cache(maxsize=1)
+def _package_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("stapel-analytics")
+    except PackageNotFoundError:  # pragma: no cover - a source checkout
+        return "0"
+
+
+#: Single flight per process: one compute per cache key at a time. Striped
+#: so the lock table stays bounded whatever keys the funnel picker produces.
+_COMPUTE_LOCKS = [threading.Lock() for _ in range(32)]
+
+
+def _compute_lock(key: str) -> threading.Lock:
+    return _COMPUTE_LOCKS[int(key[-8:], 16) % len(_COMPUTE_LOCKS)]
 
 
 def cached(window: str, steps=None, *, refresh: bool = False,
            funnel_window_seconds: int | None = None) -> tuple[DashboardData, bool]:
     """``(data, from_cache)``: the cached result, or a fresh pass stored for
-    ``DASHBOARD_CACHE_SECONDS``."""
+    ``DASHBOARD_CACHE_SECONDS``.
+
+    On a miss (or a refresh) one request per key and process computes; the
+    others wait for it and read its result, so a cold cache under several
+    open tabs costs one walk, not one per tab.
+    """
     from django.core.cache import cache
 
     ttl = int(_settings().DASHBOARD_CACHE_SECONDS or 0)
@@ -356,6 +398,29 @@ def cached(window: str, steps=None, *, refresh: bool = False,
         hit = cache.get(key)
         if hit is not None:
             return hit, True
+    lock = _compute_lock(key)
+    if not lock.acquire(blocking=False):
+        # Somebody is computing this key (or one sharing its stripe): wait,
+        # then take what they stored.
+        with lock:
+            if ttl > 0:
+                hit = cache.get(key)
+                if hit is not None:
+                    return hit, True
+            return _compute_and_store(key, ttl, window, steps, funnel_window_seconds)
+    try:
+        if ttl > 0 and not refresh:
+            hit = cache.get(key)
+            if hit is not None:
+                return hit, True
+        return _compute_and_store(key, ttl, window, steps, funnel_window_seconds)
+    finally:
+        lock.release()
+
+
+def _compute_and_store(key, ttl, window, steps, funnel_window_seconds):
+    from django.core.cache import cache
+
     data = compute(window, steps, funnel_window_seconds=funnel_window_seconds)
     if ttl > 0:
         cache.set(key, data, ttl)

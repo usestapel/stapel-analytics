@@ -15,16 +15,16 @@ def run(check):
 
 class TestBaseline:
     def test_the_suite_configuration_only_trips_the_registry_warnings(self, settings):
-        """The harness declares no project vocabulary, so W001 (ingest) and
-        W015 (the dashboard) are expected — and nothing else may fire on a
-        correct default deployment. W016 is a deploy-only check and is run
-        by its own tests."""
+        """The harness declares no project vocabulary, so W001 is expected —
+        and nothing else may fire on a correct default deployment. W015 (the
+        dashboard) needs the host to set DASHBOARD_ENABLED itself; W016 is a
+        deploy-only check. Both are run by their own tests."""
         every = []
         for name in checks.__all__:
             if name == "check_write_key_in_production":
                 continue
             every.extend(run(getattr(checks, name)))
-        assert ids(every) == {"analytics.W001", "analytics.W015"}
+        assert ids(every) == {"analytics.W001"}
 
     def test_every_check_is_registered_with_django(self):
         registered = {

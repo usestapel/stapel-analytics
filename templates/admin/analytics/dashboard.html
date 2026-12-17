@@ -61,18 +61,20 @@
     <div>
       <h2>{% translate "Unregistered event names" %}</h2>
       <table>
+        <thead><tr><th>{% translate "Event" %}</th><th class="sa-num">{% translate "Count" %}</th></tr></thead>
         <tbody>
         {% for row in data.unregistered %}<tr><td><code>{{ row.name }}</code></td><td class="sa-num">{{ row.count }}</td></tr>
-        {% empty %}<tr><td class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
+        {% empty %}<tr><td colspan="2" class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
         </tbody>
       </table>
     </div>
     <div>
       <h2>{% translate "Rejected by reason" %}</h2>
       <table>
+        <thead><tr><th>{% translate "Reason" %}</th><th>{% translate "Source" %}</th><th class="sa-num">{% translate "Count" %}</th></tr></thead>
         <tbody>
         {% for row in data.refusals %}<tr><td><code>{{ row.reason }}</code></td><td><code>{{ row.source }}</code></td><td class="sa-num">{{ row.count }}</td></tr>
-        {% empty %}<tr><td class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
+        {% empty %}<tr><td colspan="3" class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
         </tbody>
       </table>
       <p class="sa-note">{% translate "Counted per event (props, PII, timestamps, registry) and per refused request (write key, shape, size, rate). A 429 from a throttle in front of this service is not seen here." %}</p>
@@ -82,7 +84,7 @@
 
 <section class="sa-card sa-wide">
   <h2>{% translate "Events per day" %}</h2>
-  <svg class="sa-chart" viewBox="0 0 {{ events_chart.w }} {{ events_chart.h }}" role="img" aria-label="{% translate 'Events per day' %}">
+  <svg class="sa-chart" viewBox="0 0 {{ events_chart.w }} {{ events_chart.h }}" role="img" aria-label="{% blocktranslate with start=data.start|date:'Y-m-d' end=data.end|date:'Y-m-d' %}Bar chart: events per day, {{ start }} to {{ end }}. The values are in the per-day table.{% endblocktranslate %}">
     {% for tick in events_chart.axis %}<line class="sa-grid-line" x1="{{ events_chart.left }}" x2="{{ events_chart.right }}" y1="{{ tick.y }}" y2="{{ tick.y }}"/><text x="{{ events_chart.left|add:'-6' }}" y="{{ tick.y }}" text-anchor="end" dominant-baseline="middle">{{ tick.text }}</text>{% endfor %}
     {% for bar in events_chart.bars %}<rect class="sa-bar" x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.w }}" height="{{ bar.h }}" rx="2"><title>{{ bar.title }}</title></rect>{% endfor %}
     {% for label in events_chart.labels %}<text x="{{ label.x }}" y="{{ events_chart.label_y }}" text-anchor="middle">{{ label.text }}</text>{% endfor %}
@@ -92,7 +94,7 @@
 <section class="sa-card sa-wide">
   <h2>{% translate "Active per day" %}</h2>
   <div class="sa-legend">{% for key, label in series %}<span><span class="sa-swatch sa-{{ key }}"></span>{{ label }}</span>{% endfor %}</div>
-  <svg class="sa-chart" viewBox="0 0 {{ active_chart.w }} {{ active_chart.h }}" role="img" aria-label="{% translate 'Active per day' %}">
+  <svg class="sa-chart" viewBox="0 0 {{ active_chart.w }} {{ active_chart.h }}" role="img" aria-label="{% blocktranslate with start=data.start|date:'Y-m-d' end=data.end|date:'Y-m-d' %}Grouped bar chart: signed-in users, devices and sessions per day, {{ start }} to {{ end }}. The values are in the per-day table.{% endblocktranslate %}">
     {% for tick in active_chart.axis %}<line class="sa-grid-line" x1="{{ active_chart.left }}" x2="{{ active_chart.right }}" y1="{{ tick.y }}" y2="{{ tick.y }}"/><text x="{{ active_chart.left|add:'-6' }}" y="{{ tick.y }}" text-anchor="end" dominant-baseline="middle">{{ tick.text }}</text>{% endfor %}
     {% for bar in active_chart.bars %}<rect class="sa-{{ bar.series }}" x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.w }}" height="{{ bar.h }}" rx="1"><title>{{ bar.title }}</title></rect>{% endfor %}
     {% for label in active_chart.labels %}<text x="{{ label.x }}" y="{{ active_chart.label_y }}" text-anchor="middle">{{ label.text }}</text>{% endfor %}
@@ -100,6 +102,7 @@
   <details>
     <summary class="sa-meta">{% translate "Table" %}</summary>
     <table>
+      <caption>{% translate "Per day" %}</caption>
       <thead><tr><th>{% translate "Day" %}</th><th class="sa-num">{% translate "Events" %}</th>{% for key, label in series %}<th class="sa-num">{{ label }}</th>{% endfor %}</tr></thead>
       <tbody>{% for row in data.days %}<tr><td>{{ row.day|date:"Y-m-d" }}</td><td class="sa-num">{{ row.events }}</td><td class="sa-num">{{ row.users }}</td><td class="sa-num">{{ row.devices }}</td><td class="sa-num">{{ row.sessions }}</td></tr>{% endfor %}</tbody>
     </table>
@@ -176,6 +179,7 @@
     </div>
     {% endfor %}
     <p class="sa-note">{% blocktranslate with span=funnel_window_label %}Subjects (signed-in user, else device, else session) who did the steps in order within {{ span }} of their first step, inside the selected window.{% endblocktranslate %}</p>
+    <p class="sa-note">{% translate "Anonymous and signed-in activity is not joined: a person who starts anonymous and signs in mid-funnel counts as two subjects, so that path reads as not converting." %}</p>
     {% if can_save_funnel and not funnel_slug %}
     <form method="post" class="sa-funnel-form">{% csrf_token %}
       <input type="hidden" name="window" value="{{ window }}">

@@ -118,6 +118,59 @@ def guard_props(props, *, event_name: str, mode: str | None = None):
     return walk(props, "props")
 
 
+#: Batch ``context`` keys that carry a version: a dotted version string
+#: (``2.4.1``, ``10.0.19045.1234``, ``1.2.3 (4567)``) has the phone SHAPE,
+#: so in these fields only the email heuristic applies to a value that
+#: starts like a version. A phone number written with dots in a version
+#: field passes; one written any other way (``+79161234567``) does not.
+VERSION_FIELDS = ("app_version", "os_version", "sdk")
+_VERSION_RE = re.compile(r"^v?\d+(\.\d+)+([-+ _(].*)?$")
+
+
+def label_looks_like_pii(value, *, field: str) -> bool:
+    """The PII guard applied to a label: an event name, a page name, a
+    source, a context value.
+
+    The configured ``PII_GUARD`` judges the whole string (its email check is
+    a search, so ``search:someone@example.com`` and
+    ``/users/someone@example.com/profile`` are caught). Two refinements:
+    version fields are judged as versions (above), and a page path segment
+    that starts with ``+`` is judged on its own (``/users/+79161234567`` —
+    a route id never starts with ``+``).
+    """
+    text = str(value)
+    if field in VERSION_FIELDS and _VERSION_RE.match(text.strip()):
+        return bool(_EMAIL_RE.search(text))
+    guard = _guard()
+    if guard(text):
+        return True
+    if field == "page":
+        return any(segment.startswith("+") and guard(segment)
+                   for segment in text.split("/"))
+    return False
+
+
+def guard_label(value, *, path: str, field: str, redactable: bool = False,
+                mode: str | None = None):
+    """Return *value*, its redaction, or raise :class:`PiiRefused`.
+
+    ``reject`` refuses. ``strip`` redacts a *redactable* label (a context
+    value) and refuses one that is not (an event name or a source: an event
+    stored under ``[redacted]`` is a different event). ``warn`` keeps it and
+    logs the path, never the value. ``off`` does nothing.
+    """
+    mode = mode or pii_mode()
+    if mode == "off" or value in (None, "") or not label_looks_like_pii(value, field=field):
+        return value
+    if mode == "warn":
+        logger.warning("analytics: PII-shaped value at %s (kept)", path)
+        return value
+    if mode == "strip" and redactable:
+        logger.warning("analytics: PII-shaped value at %s (redacted)", path)
+        return PII_REDACTED
+    raise PiiRefused(path)
+
+
 def hash_user_id(user_id) -> str:
     """``sha256(salt + str(user_id))`` in hex — the subject key of a person.
 
@@ -140,8 +193,10 @@ def hash_user_id(user_id) -> str:
 __all__ = [
     "PII_REDACTED",
     "PiiRefused",
+    "guard_label",
     "guard_props",
     "hash_user_id",
+    "label_looks_like_pii",
     "looks_like_pii",
     "pii_mode",
 ]

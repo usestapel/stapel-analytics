@@ -237,10 +237,29 @@ def rekey_subject(*, from_user_hash: str, to_user_hash: str) -> int:
 # receipt the client got was the only record of it. These counters are that
 # record: (source, reason) -> count, coalesced in this process and written
 # as one row per key to INGEST_STATS_STREAM. No payload, no IP, no subject.
+#
+# Refusals are what an unauthenticated flood produces, so the counters never
+# write on the request path: they are flushed by their own timer (at most
+# one row per (source, reason) per FLUSH_TIMER_SECONDS per process, with or
+# without BUFFER_SYNC), at exit, or by an explicit flush_refusals(). The key
+# space is bounded too: a source that is not a configured one collapses into
+# "unknown", and past MAX_REFUSAL_KEYS distinct keys in one window the rest
+# is counted under ("unknown", "overflow").
+
+#: Distinct (source, reason) keys held per flush window, per process.
+MAX_REFUSAL_KEYS = 64
+#: Longest source name a counter row carries.
+MAX_REFUSAL_SOURCE_LENGTH = 64
+#: Flush delay of the counters when FLUSH_TIMER_SECONDS is 0/None: the
+#: counters are always coalesced, even when the event buffer is not.
+DEFAULT_REFUSAL_FLUSH_SECONDS = 5.0
+OVERFLOW_KEY = ("unknown", "overflow")
 
 _stats_lock = threading.Lock()
 _stats_pending: dict[tuple[str, str], int] = {}
 _atexit_registered = False
+_refusal_timer: threading.Timer | None = None
+_refusal_timer_pid: int | None = None
 
 
 def stats_stream_name() -> str | None:
@@ -251,18 +270,43 @@ def stats_stream_name() -> str | None:
     return str(name) if name else None
 
 
+def _known_sources() -> set[str]:
+    """Source names a counter may carry: the configured ones, nothing else."""
+    from .conf import analytics_settings
+
+    known = {"unknown", "unkeyed", str(analytics_settings.DEFAULT_SOURCE or "web")}
+    known.update(str(value) for value in (analytics_settings.WRITE_KEYS or {}).values())
+    return known
+
+
+def refusal_key(source, reason) -> tuple[str, str]:
+    """The bounded counter key for a refusal.
+
+    *source* may come from a client: anything that is not a configured
+    source (a write-key value or ``DEFAULT_SOURCE``) is counted as
+    ``unknown``, and every name is cut to ``MAX_REFUSAL_SOURCE_LENGTH``.
+    """
+    source = str(source or "unknown")
+    if source not in _known_sources():
+        source = "unknown"
+    return source[:MAX_REFUSAL_SOURCE_LENGTH], str(reason or "unknown")[:64]
+
+
 def record_refusal(source: str, reason: str, count: int = 1) -> None:
     """Count *count* refusals of *reason* for *source*.
 
-    Coalesced: a flood of refused requests becomes one row per
-    (source, reason) per flush, not one row per request.
+    Never writes: the count joins this process's pending counters and the
+    refusal timer writes them, one row per key, at most once per
+    ``FLUSH_TIMER_SECONDS``.
     """
     global _atexit_registered
 
     if count <= 0 or stats_stream_name() is None:
         return
-    key = (str(source or "unknown")[:200], str(reason or "unknown")[:100])
+    key = refusal_key(source, reason)
     with _stats_lock:
+        if key not in _stats_pending and len(_stats_pending) >= MAX_REFUSAL_KEYS:
+            key = OVERFLOW_KEY
         _stats_pending[key] = _stats_pending.get(key, 0) + int(count)
         if not _atexit_registered:
             # Registered after the event store's own atexit flush, so it runs
@@ -271,10 +315,44 @@ def record_refusal(source: str, reason: str, count: int = 1) -> None:
 
             atexit.register(flush_refusals)
             _atexit_registered = True
-    if _buffer_sync():
+    _schedule_refusal_flush()
+
+
+def _refusal_delay() -> float:
+    delay = _flush_delay()
+    return delay if delay > 0 else DEFAULT_REFUSAL_FLUSH_SECONDS
+
+
+def _schedule_refusal_flush() -> bool:
+    """Arm the counters' one-shot timer unless one is pending; True if armed."""
+    global _refusal_timer, _refusal_timer_pid
+
+    pid = os.getpid()
+    with _timer_lock:
+        if (_refusal_timer is not None and _refusal_timer_pid == pid
+                and _refusal_timer.is_alive()):
+            return False
+        _refusal_timer = threading.Timer(_refusal_delay(), _refusal_timer_flush)
+        _refusal_timer.daemon = True
+        _refusal_timer_pid = pid
+        _refusal_timer.start()
+    return True
+
+
+def _refusal_timer_flush() -> None:
+    """Timer body: write the counters, then drop this thread's connection."""
+    global _refusal_timer
+
+    from django.db import connections
+
+    with _timer_lock:
+        _refusal_timer = None
+    try:
         flush_refusals()
-    else:
-        schedule_flush()
+    except Exception:
+        logger.exception("analytics: timed flush of the refusal counters failed")
+    finally:
+        connections.close_all()
 
 
 def flush_refusals() -> int:
@@ -299,6 +377,18 @@ def flush_refusals() -> int:
     ]
     eventstore.append_batch(rows)
     return len(rows)
+
+
+def reset_refusals() -> None:
+    """Drop pending counters and disarm the counters' timer (tests)."""
+    global _refusal_timer
+
+    with _timer_lock:
+        timer, _refusal_timer = _refusal_timer, None
+    if timer is not None:
+        timer.cancel()
+    with _stats_lock:
+        _stats_pending.clear()
 
 
 # ── Bounded buffer residence ─────────────────────────────────────────
@@ -352,9 +442,9 @@ def schedule_flush() -> bool:
 
 
 def _timer_flush() -> None:
-    """Timer body: write counters and the buffer, then drop this thread's
-    database connection (a timer thread is not a request thread, nothing
-    else would close it)."""
+    """Timer body: write the event buffer, then drop this thread's database
+    connection (a timer thread is not a request thread, nothing else would
+    close it). The refusal counters have their own timer."""
     global _timer
 
     from django.db import connections
@@ -365,12 +455,35 @@ def _timer_flush() -> None:
     with _timer_lock:
         _timer = None
     try:
-        flush_refusals()
         eventstore.flush()
     except Exception:
         logger.exception("analytics: timed flush of the event buffer failed")
     finally:
         connections.close_all()
+
+
+def _after_fork_in_child() -> None:
+    """A forked child starts with no counters and fresh locks.
+
+    The parent still owns (and flushes) the counts it held at fork time; a
+    child that kept its copy would write them a second time. A lock held by
+    another parent thread at fork time stays held forever in the child, so
+    both locks are re-created rather than trusted.
+    """
+    global _stats_lock, _timer_lock, _timer, _timer_pid
+    global _refusal_timer, _refusal_timer_pid
+
+    _stats_lock = threading.Lock()
+    _timer_lock = threading.Lock()
+    _stats_pending.clear()
+    _timer = None
+    _timer_pid = None
+    _refusal_timer = None
+    _refusal_timer_pid = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def uses_default_backend() -> bool:
@@ -396,6 +509,7 @@ __all__ = [
     "flush",
     "flush_refusals",
     "record_refusal",
+    "refusal_key",
     "schedule_flush",
     "stats_stream_name",
     "iter_events",

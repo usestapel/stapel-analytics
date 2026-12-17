@@ -197,9 +197,17 @@ class IngestView(SerializerSeamMixin, APIView):
     """
 
     permission_classes = [permissions.AllowAny]
-    throttle_classes = [IngestRateThrottle]
     request_serializer_class = IngestSerializer
     response_serializer_class = IngestReceiptSerializer
+
+    def get_throttles(self):
+        """The host's throttles (``DEFAULT_THROTTLE_CLASSES``, or a
+        subclass's ``throttle_classes``) plus ``IngestRateThrottle``.
+
+        Appended, never substituted: a host's global throttle keeps applying
+        to the one endpoint anybody can reach without a session.
+        """
+        return [*super().get_throttles(), IngestRateThrottle()]
 
     def throttled(self, request, wait):
         """Count the 429 (reason ``rate``) before DRF answers it.

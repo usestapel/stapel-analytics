@@ -97,7 +97,8 @@ def check_registry_declared(app_configs, **kwargs):
         "every track() will be stored as 'unregistered'.",
         hint="Point STAPEL_ANALYTICS['EVENTS_FILE'] / ['EVENTS_FILES'] at the "
              "project's analytics/events.json catalogs, or fill "
-             "STAPEL_ANALYTICS['EVENTS'].",
+             "STAPEL_ANALYTICS['EVENTS']. Until then the admin dashboard's "
+             "funnel builder has no steps to offer.",
         id="analytics.W001",
     )]
 
@@ -565,18 +566,34 @@ def _pending_conversion_uploads() -> int:
 
 
 
+def _set_by_host(key: str) -> bool:
+    """Did the host set *key*, rather than inherit its default?"""
+    import os
+
+    from django.conf import settings
+
+    overrides = getattr(settings, "STAPEL_ANALYTICS", None) or {}
+    return key in overrides or hasattr(settings, key) or key in os.environ
+
+
 @checks.register(checks.Tags.compatibility)
 def check_dashboard_catalog(app_configs, **kwargs):
-    """W015 — the admin dashboard is on and no event is declared.
+    """W015 — the host turned the admin dashboard on and declared no event.
 
     The dashboard's funnel builder offers declared events only, and its
     health tile counts every track() as unregistered: the page renders and
     every number on it is about the missing catalog.
+
+    Fires only when the host set ``DASHBOARD_ENABLED`` itself (the settings
+    dict, a flat setting or the environment). With the default, W001
+    already reports the missing catalog and its hint names the dashboard;
+    a second warning for a page nobody opted into would be noise.
     """
     from .conf import analytics_settings
     from .registry import declared_events
 
-    if not analytics_settings.DASHBOARD_ENABLED or declared_events():
+    if (not analytics_settings.DASHBOARD_ENABLED or not _set_by_host("DASHBOARD_ENABLED")
+            or declared_events()):
         return []
     return [checks.Warning(
         "the analytics admin dashboard is enabled but no events catalog is "

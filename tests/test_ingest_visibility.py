@@ -28,6 +28,7 @@ def _declared(settings):
 
 
 def stats_rows():
+    store.flush_refusals()
     return list(store.iter_events(stream="analytics.ingest"))
 
 
@@ -65,6 +66,7 @@ class TestRefusalCounters:
 
     def test_the_dashboard_shows_them(self, api_client):
         post(api_client, {"write_key": "wk_web", "events": [{"kind": "track"}]})
+        store.flush_refusals()
         data = dashboard.compute("today")
         assert data.refusals == [{"source": "web", "reason": "missing_name", "count": 1}]
 
@@ -121,6 +123,7 @@ class TestNothingIdentifyingIsStored:
             {"name": "app.opened", "props": {"c": "x@y.example"}},
         ]})
         post(api_client, {"write_key": "wk_web", "events": []})  # throttled
+        store.flush_refusals()
         from stapel_core.django.eventstore.models import EventRecord
 
         dump = json.dumps(list(EventRecord.objects.values("stream", "payload", "project",
@@ -225,12 +228,27 @@ class TestEventsFiles:
 
 class TestNewChecks:
     def test_w015_fires_without_a_catalog_and_stays_quiet_with_one(self, settings):
-        settings.STAPEL_ANALYTICS = {}
+        settings.STAPEL_ANALYTICS = {"DASHBOARD_ENABLED": True}
         assert [w.id for w in checks.check_dashboard_catalog(None)] == ["analytics.W015"]
-        settings.STAPEL_ANALYTICS = {"EVENTS": dict(DECLARED)}
+        settings.STAPEL_ANALYTICS = {"DASHBOARD_ENABLED": True, "EVENTS": dict(DECLARED)}
         assert checks.check_dashboard_catalog(None) == []
         settings.STAPEL_ANALYTICS = {"DASHBOARD_ENABLED": False}
         assert checks.check_dashboard_catalog(None) == []
+
+    def test_w015_does_not_repeat_w001_for_a_host_that_never_opted_in(self, settings):
+        settings.STAPEL_ANALYTICS = {}
+        assert checks.check_dashboard_catalog(None) == []
+        w001 = checks.check_registry_declared(None)
+        assert [w.id for w in w001] == ["analytics.W001"]
+        assert "dashboard" in w001[0].hint
+
+    def test_w015_reads_a_flat_setting_or_the_environment_as_opt_in(self, settings, monkeypatch):
+        settings.STAPEL_ANALYTICS = {}
+        settings.DASHBOARD_ENABLED = True
+        assert [w.id for w in checks.check_dashboard_catalog(None)] == ["analytics.W015"]
+        del settings.DASHBOARD_ENABLED
+        monkeypatch.setenv("DASHBOARD_ENABLED", "true")
+        assert [w.id for w in checks.check_dashboard_catalog(None)] == ["analytics.W015"]
 
     def test_w016_is_a_deploy_check(self, settings):
         from django.core import checks as django_checks

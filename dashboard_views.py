@@ -184,6 +184,28 @@ def _funnel_choice(request):
     return steps, None, "", None
 
 
+def funnel_slug(name: str) -> str:
+    """The slug of a funnel saved under the human *name* ("" for no name).
+
+    The ``Funnel`` slug is an ASCII ``SlugField`` and the funnel API routes
+    it with ``<slug:…>``, so it stays ASCII. ``slugify`` drops every
+    non-ASCII character, which would leave a Cyrillic or emoji name with no
+    slug at all and make two names that differ only there collide; for a
+    name with any non-ASCII character (or nothing left), a short hash of the whole name is appended (or is
+    the slug: ``funnel-<hash>``). The name itself is kept as the title.
+    """
+    import hashlib
+
+    name = (name or "").strip()
+    if not name:
+        return ""
+    ascii_slug = slugify(name)
+    if ascii_slug and name.isascii():
+        return ascii_slug[:100]
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"{(ascii_slug or 'funnel')[:90].rstrip('-')}-{digest}"
+
+
 def _save_funnel(model_admin, request):
     """POST: save the picked steps as a Funnel row; redirect to it."""
     from .services import AnalyticsError, save_funnel
@@ -196,7 +218,7 @@ def _save_funnel(model_admin, request):
         for i in range(1, dashboard.MAX_DASHBOARD_FUNNEL_STEPS + 1)
     ]
     steps = [step for step in steps if step]
-    slug = slugify(name)[:100]
+    slug = funnel_slug(name)
     back = request.path + "?" + request.POST.get("query", "")
     if not slug:
         messages.error(request, _("Give the funnel a name."))

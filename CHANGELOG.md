@@ -6,6 +6,24 @@ Minor. One migration, `analytics.0007`: a proxy model (no table) that creates
 the permission `analytics.view_analyticsdashboard`. Requires stapel-core
 0.99.3 (unchanged).
 
+### Upgrade notes
+
+- **New `check --deploy` warning `analytics.W016`** (`REQUIRE_WRITE_KEY` off).
+  A deployment that runs `manage.py check --deploy --fail-level WARNING`
+  fails after the upgrade until it gives each client a write key and sets
+  `REQUIRE_WRITE_KEY = True` (or declares the `prototype` posture stage).
+- **The PII guard now judges labels** (MODULE.md §7): an event name, a page
+  name, a per-event `source` or a batch `context` value that looks like an
+  email or a phone number refuses the event (reason `pii`) under the
+  default `PII_MODE = "reject"`. A client that put an email in an event
+  name or a route will see those events rejected in the receipt.
+- **The ingest throttle is added to the host's throttles**, not instead of
+  them: a host with `DEFAULT_THROTTLE_CLASSES` keeps them on the ingest
+  view, and `INGEST_THROTTLE_RATE` adds one more.
+- Use a shared cache (not `LocMemCache`) for the throttle and the dashboard
+  cache, and behind a proxy make it OVERWRITE the trusted client-IP header
+  (MODULE.md §11, "Ingest visibility").
+
 ### Added — the admin dashboard (MODULE.md §11)
 
 - A Django admin page at `admin/analytics/analyticsdashboard/` for active
@@ -29,6 +47,18 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
   read) 0.7 s; 200k: 7 d (44k) 0.45 s, 30 d (198k) 2.2-2.5 s; 1M: today
   (21k) 0.2 s, 7 d capped at 200k 2.1 s, 30 d capped at 200k 2.2 s
   (uncapped: 988k rows, 13 s). About 11 microseconds per row.
+- The cache key carries the active time zone and the package version; a
+  cache miss is single-flight per process (one compute per key, concurrent
+  requests wait for it). The "window truncated" banner shows only when rows
+  were left out (the walk reads one row past the cap).
+- A funnel can be saved under any name: the name is the title, the slug is
+  ASCII (a name with non-ASCII characters gets its ASCII part plus a short
+  hash, `funnel-<hash>` when nothing ASCII is left).
+- Stated on the page and in MODULE.md: funnel subjects are not stitched
+  (anonymous then signed-in reads as not converting), counts are not
+  suppressed at n = 1, no tenant filter. Not delivered vs the plan: source
+  filter, custom range, stacked per-source bars, comparison for saved
+  funnels.
 - Settings: `DASHBOARD_ENABLED` (True), `DASHBOARD_MAX_EVENTS` (200000),
   `DASHBOARD_PAGE_SIZE` (5000), `DASHBOARD_CACHE_SECONDS` (300),
   `DASHBOARD_TOP_N` (20).
@@ -37,11 +67,16 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
 
 - Refusal counters: every refused event and refused request is counted as
   `(source, reason, count)` in the stream `INGEST_STATS_STREAM`
-  (`"analytics.ingest"`), coalesced per process. No payload, IP, user agent
-  or subject id. Purged with `RETENTION_DAYS`.
+  (`"analytics.ingest"`). No payload, IP, user agent or subject id. Purged
+  with `RETENTION_DAYS`. Never written on the request path (also under
+  `BUFFER_SYNC`): their own timer writes at most one row per
+  (source, reason) per `FLUSH_TIMER_SECONDS` per process (5 s when that is
+  0). Unconfigured sources count as `unknown`, at most 64 keys per window
+  (then `("unknown", "overflow")`); a forked child starts with none.
 - `INGEST_THROTTLE_RATE` (None = off): a per-client-IP DRF throttle on the
-  ingest view (`stapel_analytics.throttle.IngestRateThrottle`); a 429 is
-  counted under the reason `rate`.
+  ingest view (`stapel_analytics.throttle.IngestRateThrottle`), appended to
+  the host's `DEFAULT_THROTTLE_CLASSES`; a 429 is counted under the reason
+  `rate`.
 - `EVENTS_FILES`: a list of catalog paths merged in order after
   `EVENTS_FILE` (which keeps working). `analytics.E002` names each broken file.
 - `FLUSH_TIMER_SECONDS` (5.0): a one-shot timer flushes the event-store
@@ -51,11 +86,28 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
 - `docs/vectors/hash_user_id.json`: golden vectors for `hash_user_id`
   (unsalted and salted), shipped in the wheel for client libraries' tests.
 
+### Added — privacy
+
+- The PII guard runs over event names, page names, per-event sources and
+  batch context values at ingest (reason `pii`, detail `name` / `source` /
+  `context.<key>`; the receipt does not echo a refused name). Version
+  fields are judged as versions (`2.4.1` passes, `+79161234567` does not);
+  a page path segment starting with `+` is judged on its own.
+  `privacy.guard_label` / `privacy.label_looks_like_pii`.
+
 ### Added — checks
 
-- `analytics.W015`: the dashboard is on and no event is declared.
-- `analytics.W016` (`check --deploy`): `REQUIRE_WRITE_KEY` is off; silent in
-  the `prototype` posture stage.
+- `analytics.W015`: the host set `DASHBOARD_ENABLED` itself and no event is
+  declared. With the default value W001 alone reports it (its hint names
+  the dashboard).
+- `analytics.W016` (`check --deploy`): `REQUIRE_WRITE_KEY` is off; silent
+  when it is on or in the `prototype` posture stage. See the upgrade notes.
+
+### Tests and CI
+
+- A PostgreSQL 16 job in CI (`STAPEL_TEST_DB=postgres`, the users app
+  migrated rather than synced) runs the whole suite, including the threaded
+  timer test that SQLite cannot run.
 
 ### Fixed
 

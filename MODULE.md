@@ -347,6 +347,25 @@ same release as the ingest.
   with one deliberate one-directional refinement: an ISO-8601 date matches
   the phone SHAPE and is exempted here (the browser still redacts it, so the
   two tiers never disagree about a value that actually travels).
+- **Labels are judged too** (0.9.0). An event name, a `page` name (route
+  pattern), a per-event `source` and the batch `context` values are shown to
+  staff verbatim on the admin dashboard, so the same guard
+  (`privacy.label_looks_like_pii`, built on `PII_GUARD`) runs over them at
+  ingest. `reject` refuses the event with reason `pii` and a detail of
+  `name`, `source` or `context.<key>` (a PII-shaped context value refuses
+  every event of the batch); the receipt does not echo a refused name back
+  and the refusal counter carries only `(source, "pii", count)`. `strip`
+  redacts a context value and still refuses a name or a source (an event
+  stored under `[redacted]` would be a different event); `warn` logs the
+  path, never the value. Not refused: dotted names
+  (`appeals.list.item.opened`), route patterns with placeholders
+  (`/appeals/:id`), numeric ids in paths (`/orders/1234567`), dotted
+  versions (`2.4.1`, `10.0.19045.1234`, `1.2.3 (4567)`). Refused besides
+  emails anywhere in a label: a phone-shaped name or context value, and a
+  page path segment that starts with `+` (`/users/+79161234567`). Known
+  gaps: a phone written with dots in a version field (`555.123.4567` reads
+  as a version), a phone without `+` inside a longer path. Anon, session and
+  event ids are opaque and not judged (a numeric device id is phone-shaped).
 - **User hash**: `sha256(USER_HASH_SALT + user_id)`, and the salt is EMPTY by
   default because `@stapel/analytics`' `hash.ts` hashes unsalted. A salt is a
   real privacy improvement and a real break of the client/server funnel join
@@ -961,8 +980,8 @@ CODE, so they are never readable from an environment variable.
 | `analytics.W012` | Warning | the conversion feed is on, no name map is set, and its conversion name is empty or still the placeholder |
 | `analytics.W014` | Warning | database check: the feed is on and outbox rows carry a conversion action missing from `CONVERSION_FEED_CONVERSION_NAMES` (held back) |
 | `analytics.W013` | Warning | `ATTRIBUTION_COOKIE['NAME']` is set and `AttributionCookieMiddleware` is not in `MIDDLEWARE` |
-| `analytics.W015` | Warning | `DASHBOARD_ENABLED` and no event is declared (no catalog registered): the funnel builder is empty and every track counts as unregistered |
-| `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when the stapel-core posture declares the `prototype` stage |
+| `analytics.W015` | Warning | the host set `DASHBOARD_ENABLED` itself (settings dict, flat setting or environment) and no event is declared: the funnel builder is empty and every track counts as unregistered. With the default value W001 alone reports the missing catalog (its hint names the dashboard) |
+| `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when `REQUIRE_WRITE_KEY` is on or the stapel-core posture declares the `prototype` stage. New in 0.9.0: a deployment running `check --deploy --fail-level WARNING` fails until it sets write keys |
 
 ---
 
@@ -1100,14 +1119,40 @@ project `TIME_ZONE`:
 - **Funnel**: pick 2-5 declared events in order (or open a saved / declared
   funnel); counts and conversion per step within the window, per subject
   (`SUBJECT_RESOLVER`: user hash, else anon id, else session), with the
-  funnel's conversion window measured from the first step. "Save funnel"
-  writes an ordinary `Funnel` row (name + ordered event names, validated
-  against the registry) — the existing table, so no new model.
+  funnel's conversion window measured from the first step. There is **no
+  anonymous-to-signed-in stitching**: a person who starts anonymous and
+  signs in mid-funnel is two subjects (anon id, then user hash), so that
+  path reads as not converting; the page says so under the funnel. "Save
+  funnel" writes an ordinary `Funnel` row (the name as the title, ordered
+  event names validated against the registry) — the existing table, so no
+  new model. The slug is ASCII (`SlugField`, routed as `<slug:…>`): an ASCII
+  name is slugified (`Open to done` → `open-to-done`); a name with any
+  non-ASCII character gets its ASCII part plus a short hash of the whole
+  name (`Café checkout` → `cafe-checkout-<8 hex>`, an emoji or a Cyrillic
+  name → `funnel-<8 hex>` or `<ascii part>-<8 hex>`). A slug that already exists is refused, never
+  overwritten.
 
 Only aggregates are rendered. No `user_hash`, anon id or session id ever
 reaches the template, and there is no per-subject drill-down; raw rows stay
 in the event-store admin at HIGH clearance. Tests assert that the HTML of
-every window contains none of the seeded subject ids.
+every window and the cached object contain none of the seeded subject ids.
+Every client-chosen string (event and page names, sources, platform, app
+version) is autoescaped, in tables and in SVG `<title>`s alike.
+
+### What the page exposes, and what it does not
+
+- **Aggregates at n = 1.** Counts are not suppressed below a threshold. A
+  staff member who knows one person's habits (the only user of a rare
+  platform/version, the only event in "today") can single out that
+  person's behaviour from the aggregates in a narrow window. That is
+  acceptable for the named platform staff the permission is granted to, and
+  it is the reason the permission must never go to a tenant-level role.
+  k-anonymity suppression of small cells is a follow-up, not in 0.9.0.
+- **No tenant filter.** Every tenant's events of the deployment are counted
+  together (see "Access" above).
+- **Not delivered vs the plan**: a source filter, a custom date range,
+  stacked per-source bars, and period comparison for saved funnels. The
+  page offers today / 7 days / 30 days over all sources.
 
 ### Query design and limits
 
@@ -1120,8 +1165,12 @@ A capped walk drops the OLDEST part of the window and the page shows a
 "window truncated" banner naming the cut-off time. Duplicate event ids are
 removed at read time by `(source, event_id)` (no write-path dedupe). A
 second, small walk reads the refusal counters. The result is cached for
-`DASHBOARD_CACHE_SECONDS` per (window, funnel steps); `?refresh=1`
-recomputes.
+`DASHBOARD_CACHE_SECONDS` per (window, funnel steps, active time zone,
+package version); `?refresh=1` recomputes. A cache miss is single-flight per
+process: one request computes a key, concurrent ones wait and read its
+result (concurrent refreshes share one compute too). "Window truncated"
+means rows were actually left out: the walk reads one row past the cap to
+tell "exactly `DASHBOARD_MAX_EVENTS` rows" from "more".
 
 Measured on PostgreSQL 16 (synthetic rows spread evenly over 30 days, one
 worker, uncached render of `compute()`), see the 0.9.0 CHANGELOG for the
@@ -1158,8 +1207,18 @@ bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
   refused request (`write_key`, `batch_shape`, `batch_too_large`,
   `body_too_large`, `rate`) is counted as `(source, reason, count)` in the
   stream `INGEST_STATS_STREAM` (default `analytics.ingest`). Counters are
-  coalesced per process and written one row per (source, reason) per flush.
-  No payload, no IP, no user agent, no subject id. A bad write key is
+  coalesced per process and NEVER written on the request path, with or
+  without `BUFFER_SYNC`: their own timer writes at most one row per
+  (source, reason) per `FLUSH_TIMER_SECONDS` per process (5 s when that is
+  0), plus a flush at exit. The key space is bounded: a source that is not
+  a configured one (a `WRITE_KEYS` value, `DEFAULT_SOURCE`, `unknown`,
+  `unkeyed`) is counted as `unknown`, names are cut to 64 characters, and
+  past 64 distinct keys in one window the rest goes to
+  `("unknown", "overflow")`. An unauthenticated flood therefore costs a
+  handful of rows per worker per interval, not one INSERT per refused
+  request. A forked worker starts with no pending counts (the parent keeps
+  and writes its own). The dashboard shows counters up to one interval
+  late. No payload, no IP, no user agent, no subject id. A bad write key is
   counted under the source `unkeyed` (the key itself is not stored); a
   throttled or oversized request under `unknown` (the body is not read). The
   stream is purged by `purge_analytics` with `RETENTION_DAYS`. A 429 from a
@@ -1167,10 +1226,19 @@ bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
   invisible here.
 - **Throttle.** `INGEST_THROTTLE_RATE = "120/min"` adds a per-client-IP DRF
   throttle (`stapel_analytics.throttle.IngestRateThrottle`) to the ingest
-  view, keyed by `stapel_core.security.proxy.client_ip` (configure
-  `STAPEL_SECURITY["TRUSTED_PROXY_HEADER"]` behind a proxy). Off by default.
-  It uses the default cache; the IP exists only in the cache key for the
-  rate window. A host with its own ingest throttle module can delete it.
+  view, AFTER the host's own `DEFAULT_THROTTLE_CLASSES` (they keep applying;
+  before 0.9.0 the view had no throttles of its own and the host's applied
+  alone). Off by default. The IP exists only in the cache key for the rate
+  window. Consumer notes:
+  - It keys on `stapel_core.security.proxy.client_ip`. Behind a proxy, set
+    `STAPEL_SECURITY["TRUSTED_PROXY_HEADER"]` AND make the proxy OVERWRITE
+    that header (nginx `proxy_set_header X-Real-IP $remote_addr;`), never
+    append to a client-supplied one: an appended `X-Forwarded-For` lets a
+    client choose its own key and walk past the limit.
+  - It counts in the default cache. With `LocMemCache` every worker process
+    counts on its own (the effective limit is rate x workers); use a shared
+    cache (Redis, Memcached, the database cache) for the throttle and for
+    the dashboard cache, which otherwise computes once per worker.
 - **Buffer residence.** `STAPEL_EVENTSTORE["BUFFER_SYNC"] = True` writes
   every accepted batch before the 202 (one bulk INSERT per batch; loss
   window on a killed worker: none). Without it, the event store buffers

@@ -109,8 +109,10 @@ DEFAULTS = {
     # 429 and is counted under the reason "rate" in INGEST_STATS_STREAM.
     "INGEST_THROTTLE_RATE": None,
     # Event-store stream that receives ingest refusal counters:
-    # {"source", "reason", "count"} rows, coalesced per process, no payloads,
-    # no IPs, no subject ids. Purged with RETENTION_DAYS like the main stream.
+    # {"source", "reason", "count"} rows, coalesced per process and written
+    # by their own timer (at most one row per key per FLUSH_TIMER_SECONDS,
+    # never on the request path, BUFFER_SYNC or not), no payloads, no IPs,
+    # no subject ids. Purged with RETENTION_DAYS like the main stream.
     # None = do not record refusals.
     "INGEST_STATS_STREAM": "analytics.ingest",
     # Upper bound, in seconds, on how long an accepted batch (and the refusal
@@ -118,7 +120,8 @@ DEFAULTS = {
     # flushes the event store's buffer this long after the first buffered
     # append. 0/None = no timer (the buffer then flushes on size, on a later
     # append past BUFFER_INTERVAL, on a read in this process, or at exit).
-    # Irrelevant when STAPEL_EVENTSTORE["BUFFER_SYNC"] is on.
+    # The event buffer ignores it when STAPEL_EVENTSTORE["BUFFER_SYNC"] is
+    # on; the refusal counters always use it (5 s when 0/None).
     "FLUSH_TIMER_SECONDS": 5.0,
 
     # ── Privacy (analytics-standard §1.4) ────────────────────────────
