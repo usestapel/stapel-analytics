@@ -71,6 +71,8 @@ def append_unique(monkeypatch):
     from stapel_core import eventstore
 
     monkeypatch.setattr(eventstore, "append_unique", StandIn(), raising=False)
+    # The stand-in keeps its claims in memory: there is no table to look up.
+    monkeypatch.setattr(store, "claim_table_ready", lambda: True)
     yield "stand-in"
 
 
@@ -352,6 +354,15 @@ class TestOlderCore:
         assert second["duplicate"] == 0 and second["duplicates"] == []
         assert len(list(store.iter_events())) == 2
         assert checks.check_claim_retention(None) == []
+
+    def test_an_engine_without_claims_stores_as_before(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.setattr(eventstore, "claims_supported", lambda: False, raising=False)
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        services.record_batch(body)
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 2
 
     def test_inversion_the_guard_is_what_keeps_an_older_core_working(self, monkeypatch):
         from stapel_core import eventstore

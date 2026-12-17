@@ -148,10 +148,20 @@ def claim_table_ready() -> bool:
 
 
 def dedupe_enabled() -> bool:
-    """``DEDUPE_EVENT_IDS`` is on and the store can do it."""
+    """``DEDUPE_EVENT_IDS`` is on and the store can do it here.
+
+    "Here" is the database engine: claims need PostgreSQL or SQLite 3.35+
+    (``eventstore.claims_supported``, core's ``stapel_eventstore.W001``).
+    On any other engine the ingest stores every copy rather than failing.
+    """
     from .conf import analytics_settings
 
-    return bool(analytics_settings.DEDUPE_EVENT_IDS) and dedupe_available()
+    if not (bool(analytics_settings.DEDUPE_EVENT_IDS) and dedupe_available()):
+        return False
+    from stapel_core import eventstore
+
+    supported = getattr(eventstore, "claims_supported", None)
+    return True if supported is None else bool(supported())
 
 
 def append_unique(events) -> tuple[list, list]:
