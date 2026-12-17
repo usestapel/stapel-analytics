@@ -741,9 +741,38 @@ def check_claim_migration(app_configs, **kwargs):
     )]
 
 
+@checks.register(checks.Tags.compatibility, deploy=True)
+def check_clear_claims(app_configs, **kwargs):
+    """W019 — claim rows written by 0.10.0 still hold anon/session ids in clear.
+
+    TRANSITION(0.11.0): removed with ``store.legacy_claimed``. Quiet once
+    the rows have aged out or ``analytics_purge_clear_claims`` has run. A
+    deploy check (``check --deploy``): it scans the stream's claims, which
+    must not run at every ``manage.py`` command.
+    """
+    from . import store
+
+    if not store.dedupe_enabled():
+        return []
+    try:
+        if not store.claim_table_ready() or not store.clear_claims().exists():
+            return []
+    except Exception:  # noqa: BLE001 — a check never breaks boot
+        return []
+    return [checks.Warning(
+        "the event id claim table holds claims in the 0.10.0 format, which "
+        "contain anonymous or session ids in clear and are not reached by "
+        "erasure; they age out after CLAIM_RETENTION_DAYS.",
+        hint="Run `manage.py analytics_purge_clear_claims` to remove them now "
+             "(a re-send of such an event is then stored once more).",
+        id="analytics.W019",
+    )]
+
+
 __all__ = [
     "check_adapters",
     "check_claim_migration",
+    "check_clear_claims",
     "check_claim_retention",
     "check_attribution_middleware",
     "check_bridge_targets",

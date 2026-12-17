@@ -76,6 +76,27 @@ def _fit(value: str) -> str:
     return "h:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _compose(*, event_id, anon_id=None, session_id=None, global_id: bool = False) -> str | None:
+    """The unambiguous ``(kind, emitter, event id)`` string a key is made of.
+
+    ``a<len>:<anon>:<id>`` / ``s<len>:<session>:<id>`` / ``g:<id>``: the kind
+    letter and the length prefix keep the parts from running into each other.
+    Never stored: only its digest is (see :func:`dedupe_key`).
+    """
+    event_id = str(event_id)
+    if global_id:
+        return f"g:{event_id}"
+    if anon_id:
+        return f"a{len(str(anon_id))}:{anon_id}:{event_id}"
+    if session_id:
+        return f"s{len(str(session_id))}:{session_id}:{event_id}"
+    return None
+
+
+def _digest(composed: str) -> str:
+    return "h:" + hashlib.sha256(composed.encode("utf-8")).hexdigest()
+
+
 def dedupe_key(
     *,
     source,
@@ -90,27 +111,57 @@ def dedupe_key(
     ``"<epoch ms>-<seq>"`` with a counter that restarts at 0, so two devices
     produce the same id the moment they emit in the same millisecond. The
     key therefore scopes the id to the emitter: the anon id, else the
-    session id (``a<len>:<anon>:<id>`` / ``s<len>:<session>:<id>``; the
-    length prefix keeps the parts from running into each other). An event
-    with neither is not de-duplicated — it is stored every time, as before.
-    An id the SERVER minted from a globally unique value (an outbox event
-    id, ``global_id``) needs no scope: ``g:<id>``. Used for the write-time
-    claim and for the dashboard's read-time pass alike, so both agree on
-    what "the same event" means (the read-time pass sees no ``global_id``:
-    server events are de-duplicated at write time only).
+    session id. An event with neither is not de-duplicated — it is stored
+    every time, as before. An id the SERVER minted from a globally unique
+    value (an outbox event id, ``global_id``) needs no scope.
+
+    The key is ALWAYS a digest, ``h:`` + the SHA-256 hex of the composed
+    ``(kind, emitter, id)`` string (:func:`_compose`): the claim table is
+    stapel-core's, outside this module's erasure, and an anon or session id
+    stored in it in clear would outlive the erasure of its subject. Server
+    ids carry no personal data and are hashed the same way, so there is one
+    code path and one key shape (fixed 66 characters, so nothing is ever
+    cut). Used for the write-time claim and for the dashboard's read-time
+    pass alike, so both agree on what "the same event" means (the read-time
+    pass sees no ``global_id``: server events are de-duplicated at write
+    time only).
     """
     if not event_id or not source:
         return None
-    event_id = str(event_id)
-    if global_id:
-        key = f"g:{event_id}"
-    elif anon_id:
-        key = f"a{len(str(anon_id))}:{anon_id}:{event_id}"
-    elif session_id:
-        key = f"s{len(str(session_id))}:{session_id}:{event_id}"
-    else:
+    composed = _compose(
+        event_id=event_id, anon_id=anon_id, session_id=session_id, global_id=global_id
+    )
+    if composed is None:
         return None
-    return _fit(str(source)), _fit(key)
+    return _fit(str(source)), _digest(composed)
+
+
+def legacy_dedupe_key(
+    *,
+    source,
+    event_id,
+    anon_id=None,
+    session_id=None,
+    global_id: bool = False,
+) -> tuple[str, str] | None:
+    """The key 0.10.0 wrote: the composed string in clear (hashed past 255).
+
+    Read only by the transition lookup in ``store.append_unique``.
+    TRANSITION(0.11.0): delete this function, ``NormalizedEvent.
+    legacy_dedupe_key`` and ``store.legacy_claimed`` once every 0.10.0 claim
+    has aged out (``CLAIM_RETENTION_DAYS``, 7 days after the last 0.10.0 node
+    stopped). A composed string past 255 characters was already hashed by
+    0.10.0 with the very same digest, so ``None`` is returned for those:
+    nothing to look up under another name.
+    """
+    if not event_id or not source:
+        return None
+    composed = _compose(
+        event_id=event_id, anon_id=anon_id, session_id=session_id, global_id=global_id
+    )
+    if composed is None or len(composed) > CLAIM_KEY_LIMIT:
+        return None
+    return _fit(str(source)), composed
 
 
 class IngestRefused(Exception):
@@ -153,6 +204,16 @@ class NormalizedEvent:
 
     def dedupe_key(self) -> tuple[str, str] | None:
         return dedupe_key(
+            source=self.source,
+            event_id=self.event_id,
+            anon_id=self.anon_id,
+            session_id=self.session_id,
+            global_id=self.global_id,
+        )
+
+    def legacy_dedupe_key(self) -> tuple[str, str] | None:
+        """TRANSITION(0.11.0): see :func:`legacy_dedupe_key`."""
+        return legacy_dedupe_key(
             source=self.source,
             event_id=self.event_id,
             anon_id=self.anon_id,

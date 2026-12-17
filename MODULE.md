@@ -240,12 +240,16 @@ batch's). Client ids are assumed unique only **per installation** — the
 native hub mints `"<epoch ms>-<seq>"` with a counter that restarts, so two
 devices emitting in one millisecond share an id, and scoping by the emitter
 keeps both events. An event with an id but neither anon nor session id is
-**not de-duplicated** (stored every time). The composed key is
-`a<len>:<anon>:<id>` / `s<len>:<session>:<id>`, hashed (`h:<sha256 hex>`)
-when it would exceed the claim table's 255 characters — never truncated.
-Server-side `track(event_id=…)` and the comm bridge (which passes
+**not de-duplicated** (stored every time). The composed string is
+`a<len>:<anon>:<id>` / `s<len>:<session>:<id>` (kind letter plus length
+prefix keep the parts apart), and **only its digest is stored**:
+`h:<sha256 hex>`, always 66 characters, never cut. Since 0.10.1 the claim
+table holds no identifier in clear — it is stapel-core's table, outside the
+erasure of §7, and 0.10.0 kept anon and session ids in it for the claim
+window. Server-side `track(event_id=…)` and the comm bridge (which passes
 `action:<type>:<outbox event id>`) use a globally unique id with no emitter
-scope (`g:<id>`), so an outbox redelivery of a bridged action is stored
+scope (composed as `g:<id>`; it carries no personal data and is hashed like
+the rest, for one code path), so an outbox redelivery of a bridged action is stored
 once; `track()` without `event_id` stores every call. An event id longer
 than `MAX_ID_LENGTH` is refused with the reason `id_too_long` (it used to
 be cut, which could merge two ids into one). The same key drives the
@@ -274,6 +278,22 @@ and never fails. Deployed before core's migration
 batch is appended without de-duplication (`analytics.W018` warns at
 boot); the table appearing later takes effect without a restart. Rows stored twice before the upgrade stay; the dashboard
 still skips them at read time (§11).
+
+**Upgrading from 0.10.0 (transition, removed in 0.11.0).** Claims written by
+0.10.0 are in the old clear format. (1) A re-send of an event claimed under
+the old format is still a duplicate: `store.legacy_claimed` asks for the old
+key with one extra read-only query per batch (`TRANSITION(0.11.0)` marks it
+and its companions: `ingest.legacy_dedupe_key`, `analytics.W019`, the purge
+command). (2) The old rows hold anon/session ids in clear until they age out
+(`CLAIM_RETENTION_DAYS`, 7 days); `analytics.W019` warns while they exist and
+`manage.py analytics_purge_clear_claims [--dry-run]` deletes them now,
+idempotently (cost: a re-send of such an event in the rest of its window is
+stored once more). It goes through core's `EventIdClaim` model by its
+`stream` and `event_id` columns, never raw SQL: core's public
+`prune_claims` takes only a cutoff for every stream, so it cannot do this
+selectively, and a migration here would put a data change on a table of
+core's in this package's migration graph. Only this stream's `a…`/`s…` rows
+are removed; digests and `g:` server-id rows stay.
 
 Partial acceptance is deliberate. The facade retries a batch until its ladder
 gives up and DROPS all twenty events, so condemning nineteen good ones for
@@ -450,7 +470,12 @@ same release as the ingest.
   to go. Both protocols reach the same code: the 0.5.0 bus request (wired by
   `stapel_core.gdpr.register_gdpr_owner` in `apps.py` — erasure request,
   owner probe, legacy `user.deleted`) and the in-process
-  `AnalyticsGDPRProvider`.
+  `AnalyticsGDPRProvider`. The write-time de-duplication claims (§4) are in
+  stapel-core's table, which erasure does not touch, and there is nothing to
+  erase in it: since 0.10.1 a claim is a SHA-256 digest of the emitter and
+  event id, never the id (a test searches the table for the erased anon and
+  session ids after `erase_account`). Claims written by 0.10.0 carry the ids
+  in clear until they age out or `analytics_purge_clear_claims` runs.
 - **Retention** (`RETENTION_DAYS`, default 400 days), applied by
   `manage.py purge_analytics` / `stapel_analytics.tasks.purge_analytics_events`.
   `None` means keep forever, which for personal data is a decision —
@@ -1055,6 +1080,7 @@ CODE, so they are never readable from an environment variable.
 | `analytics.W015` | Warning | the host set `DASHBOARD_ENABLED` itself (settings dict, flat setting or environment) and no event is declared: the funnel builder is empty and every track counts as unregistered. With the default value W001 alone reports the missing catalog (its hint names the dashboard) |
 | `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when `REQUIRE_WRITE_KEY` is on or the stapel-core posture declares the `prototype` stage. New in 0.9.0: a deployment running `check --deploy --fail-level WARNING` fails until it sets write keys. Silent, like W010, when the collector is not mounted |
 | `analytics.W018` | Warning | write-time de-duplication is on and stapel-core's migration `stapel_eventstore.0002_eventidclaim` is not applied (ingest appends without de-duplication until it is) |
+| `analytics.W019` | Warning | the claim table still holds 0.10.0 claims with anon/session ids in clear (until they age out or `manage.py analytics_purge_clear_claims` runs; removed in 0.11.0) |
 | `analytics.W017` | Warning | write-time de-duplication is on and `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` is shorter than `MAX_EVENT_AGE_SECONDS` (a re-send arriving in between is stored twice) |
 
 ---

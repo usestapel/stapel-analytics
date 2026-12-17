@@ -1,5 +1,39 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.10.1] — unreleased
+
+Patch. No migration of this package. Privacy fix to 0.10.0's write-time
+de-duplication; the wire and the receipt are unchanged.
+
+### Fixed
+
+- **The claim table never holds an identifier in clear.** 0.10.0 stored the
+  de-duplication key as `a<len>:<anon id>:<event id>` /
+  `s<len>:<session id>:<event id>` in stapel-core's `EventIdClaim` table
+  (only keys over 255 characters were hashed). Erasure does not touch that
+  table, so after `erase_account` / `erase_anonymous` the ids of the erased
+  subject stayed there for up to `CLAIM_RETENTION_DAYS` (7 days). The key is
+  now always `h:` + the SHA-256 hex of the same length-prefixed composition
+  (server ids, `g:<id>`, are hashed too: one code path). The dashboard's
+  read-time pass uses the same `ingest.dedupe_key`, so it still collapses
+  stored rows. Tests: no raw id in the table after ingest, and after
+  `erase_account`.
+
+### Upgrade
+
+- A re-send of an event claimed by 0.10.0 is still a duplicate: for this
+  transition the ingest also looks up the old key (one read-only query per
+  batch; `TRANSITION(0.11.0)`, removed in 0.11.0).
+- Old rows hold ids in clear until they age out (7 days).
+  `analytics.W019` warns while they exist; run
+  `manage.py analytics_purge_clear_claims` (`--dry-run` counts) to delete
+  them now. Idempotent. A re-send of such an event during the rest of its
+  window is then stored once more. The command goes through core's
+  `EventIdClaim` model, not raw SQL, because core's `prune_claims` takes only
+  a cutoff for every stream.
+
 ## [0.10.0] — 2026-12-17
 
 Minor: the ingest receipt gains fields and re-sent events are no longer
