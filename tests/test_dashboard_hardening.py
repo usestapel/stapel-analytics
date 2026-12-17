@@ -80,6 +80,48 @@ class TestRefusalWritesAreBounded:
         assert all(len(rows) <= 3 for rows in batches)
         assert sum(row.payload["count"] for rows in batches for row in rows) == recorded
 
+    def test_the_counter_timer_also_writes_the_store_buffer(self, settings):
+        """Without BUFFER_SYNC the store only buffers what the counters hand
+        it; the counter timer flushes the store so nothing waits for the
+        next unrelated append."""
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": False}
+        settings.STAPEL_ANALYTICS = {"EVENTS": dict(DECLARED), "FLUSH_TIMER_SECONDS": 0.05}
+        calls = []
+        done = threading.Event()
+
+        def flushed():
+            calls.append("flush")
+            done.set()
+
+        with mock.patch("stapel_core.eventstore.append_batch",
+                        side_effect=lambda rows: calls.append("append")), \
+                mock.patch("stapel_core.eventstore.flush", side_effect=flushed), \
+                mock.patch("django.db.connections.close_all"):
+            store.record_refusal("web", "pii")
+            assert done.wait(2)
+        assert calls == ["append", "flush"]
+
+    def test_the_counters_reach_the_table_within_an_interval_without_buffer_sync(self, settings):
+        from stapel_core import eventstore
+
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": False, "BUFFER_SIZE": 1000,
+                                      "BUFFER_INTERVAL": 3600}
+        settings.STAPEL_ANALYTICS = {"EVENTS": dict(DECLARED), "FLUSH_TIMER_SECONDS": 0.05}
+        written = []
+        real_flush = eventstore.flush
+        with mock.patch("stapel_analytics.store._refusal_timer_flush") as body:
+            store.record_refusal("web", "pii")
+            store._refusal_timer.join(2)
+        assert body.call_count == 1
+        # Run the real timer body on this thread (SQLite in memory is
+        # per-connection): after it, the row is in the table, not the buffer.
+        with mock.patch("django.db.connections.close_all"), \
+                mock.patch("stapel_core.eventstore.flush",
+                           side_effect=lambda: written.append(real_flush())):
+            store._refusal_timer_flush()
+        assert written
+        assert ingest_rows().count() == 1
+
     def test_zero_flush_timer_still_coalesces_the_counters(self, settings):
         settings.STAPEL_ANALYTICS = {"EVENTS": dict(DECLARED), "FLUSH_TIMER_SECONDS": 0}
         with mock.patch("stapel_core.eventstore.append_batch") as append:

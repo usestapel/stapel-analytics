@@ -351,21 +351,39 @@ same release as the ingest.
   pattern), a per-event `source` and the batch `context` values are shown to
   staff verbatim on the admin dashboard, so the same guard
   (`privacy.label_looks_like_pii`, built on `PII_GUARD`) runs over them at
-  ingest. `reject` refuses the event with reason `pii` and a detail of
-  `name`, `source` or `context.<key>` (a PII-shaped context value refuses
-  every event of the batch); the receipt does not echo a refused name back
-  and the refusal counter carries only `(source, "pii", count)`. `strip`
-  redacts a context value and still refuses a name or a source (an event
-  stored under `[redacted]` would be a different event); `warn` logs the
-  path, never the value. Not refused: dotted names
-  (`appeals.list.item.opened`), route patterns with placeholders
-  (`/appeals/:id`), numeric ids in paths (`/orders/1234567`), dotted
-  versions (`2.4.1`, `10.0.19045.1234`, `1.2.3 (4567)`). Refused besides
-  emails anywhere in a label: a phone-shaped name or context value, and a
-  page path segment that starts with `+` (`/users/+79161234567`). Known
-  gaps: a phone written with dots in a version field (`555.123.4567` reads
-  as a version), a phone without `+` inside a longer path. Anon, session and
-  event ids are opaque and not judged (a numeric device id is phone-shaped).
+  ingest.
+  - **Names, pages, sources**: `reject` and `strip` refuse the event with
+    reason `pii` and a detail of `name` or `source` (an event stored under
+    `[redacted]` would be a different event); `warn` keeps it and logs the
+    path, never the value. The receipt does not echo a refused name back;
+    the dashboard's "Rejected by reason" table counts it as
+    `(source, pii)`.
+  - **Context values are never a reason to refuse**: a PII-shaped value is
+    replaced by `[redacted]` in every mode but `off`, the events are kept,
+    and the batch is counted once per redacted key under the reason
+    `pii_context` (no value stored), so an operator sees it on the
+    dashboard.
+  - **Detection**: an email anywhere in the label; a phone-shaped whole
+    label; and per segment of a name, path or source (split on
+    `/ : ? # & =`): a segment starting with `+` judged on its own, a run of
+    10 or more digits, or a phone-shaped segment with 10+ digits
+    (`/users/89991234567`, `/call/8 (999) 123-45-67`,
+    `user_89991234567`). 10 because phone numbers carry 10-15 digits in
+    national or E.164 form; route ids up to 9 digits stay legal. UUID
+    segments are exempt. A **10+ digit id in a concrete path is refused**:
+    clients send route PATTERNS (`/users/:id`), which is the ingest
+    contract for `page` names.
+  - **Not refused**: dotted names (`appeals.list.item.opened`), route
+    patterns (`/appeals/:id`), ids up to 9 digits (`/orders/1234567`),
+    UUIDs, dates (`/archive/2024-12-15`), device models (`SM-G991B`),
+    version slugs (`/docs/v2.4.1`). In `app_version` / `os_version` / `sdk`
+    a value that reads as a version is a version: dotted (`2.4.1`,
+    `10.0.19045.1234`, `1.2.3 (4567)`) or a bare build number (`20241215`,
+    `1234567`); only the email check applies to it.
+  - Known gaps: a phone written as a version (dots only, or digits only) in
+    a version field; a phone of fewer than 10 digits split by separators
+    inside a longer segment. Anon, session and event ids are opaque and not
+    judged (a numeric device id is phone-shaped).
 - **User hash**: `sha256(USER_HASH_SALT + user_id)`, and the salt is EMPTY by
   default because `@stapel/analytics`' `hash.ts` hashes unsalted. A salt is a
   real privacy improvement and a real break of the client/server funnel join
@@ -1168,7 +1186,8 @@ second, small walk reads the refusal counters. The result is cached for
 `DASHBOARD_CACHE_SECONDS` per (window, funnel steps, active time zone,
 package version); `?refresh=1` recomputes. A cache miss is single-flight per
 process: one request computes a key, concurrent ones wait and read its
-result (concurrent refreshes share one compute too). "Window truncated"
+result (concurrent refreshes share one compute too). The locks are 32
+stripes, so two keys in one stripe also wait for each other. "Window truncated"
 means rows were actually left out: the walk reads one row past the cap to
 tell "exactly `DASHBOARD_MAX_EVENTS` rows" from "more".
 
@@ -1205,12 +1224,15 @@ bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
 - **Refusal counters.** Every refused event (`pii`, `props_too_large`,
   `too_old`, `invalid_ts`, `unregistered` in `reject` mode, ...) and every
   refused request (`write_key`, `batch_shape`, `batch_too_large`,
-  `body_too_large`, `rate`) is counted as `(source, reason, count)` in the
+  `body_too_large`, `rate`), plus each batch whose context was redacted
+  (`pii_context`, events kept), is counted as `(source, reason, count)` in the
   stream `INGEST_STATS_STREAM` (default `analytics.ingest`). Counters are
   coalesced per process and NEVER written on the request path, with or
   without `BUFFER_SYNC`: their own timer writes at most one row per
   (source, reason) per `FLUSH_TIMER_SECONDS` per process (5 s when that is
-  0), plus a flush at exit. The key space is bounded: a source that is not
+  0), and flushes the event store's buffer right after, so the rows reach
+  the table within one interval even without `BUFFER_SYNC`; plus a flush at
+  exit. The key space is bounded: a source that is not
   a configured one (a `WRITE_KEYS` value, `DEFAULT_SOURCE`, `unknown`,
   `unkeyed`) is counted as `unknown`, names are cut to 64 characters, and
   past 64 distinct keys in one window the rest goes to

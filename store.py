@@ -340,15 +340,22 @@ def _schedule_refusal_flush() -> bool:
 
 
 def _refusal_timer_flush() -> None:
-    """Timer body: write the counters, then drop this thread's connection."""
+    """Timer body: write the counters, then drop this thread's connection.
+
+    ``flush_refusals`` hands the rows to the event store, which without
+    ``BUFFER_SYNC`` only buffers them; nothing else writes that buffer in a
+    quiet process, so the store is flushed here too.
+    """
     global _refusal_timer
 
     from django.db import connections
+    from stapel_core import eventstore
 
     with _timer_lock:
         _refusal_timer = None
     try:
-        flush_refusals()
+        if flush_refusals():
+            eventstore.flush()
     except Exception:
         logger.exception("analytics: timed flush of the refusal counters failed")
     finally:

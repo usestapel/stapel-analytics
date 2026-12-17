@@ -373,11 +373,14 @@ def _package_version() -> str:
 
 
 #: Single flight per process: one compute per cache key at a time. Striped
-#: so the lock table stays bounded whatever keys the funnel picker produces.
+#: so the lock table stays bounded whatever keys the funnel picker produces:
+#: 32 locks, so two different keys that hash to one stripe also wait for
+#: each other (the waiter then misses the cache and computes its own key).
 _COMPUTE_LOCKS = [threading.Lock() for _ in range(32)]
 
 
 def _compute_lock(key: str) -> threading.Lock:
+    """The stripe of *key*: shared with every key of the same hash bucket."""
     return _COMPUTE_LOCKS[int(key[-8:], 16) % len(_COMPUTE_LOCKS)]
 
 

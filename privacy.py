@@ -118,13 +118,38 @@ def guard_props(props, *, event_name: str, mode: str | None = None):
     return walk(props, "props")
 
 
-#: Batch ``context`` keys that carry a version: a dotted version string
-#: (``2.4.1``, ``10.0.19045.1234``, ``1.2.3 (4567)``) has the phone SHAPE,
-#: so in these fields only the email heuristic applies to a value that
-#: starts like a version. A phone number written with dots in a version
-#: field passes; one written any other way (``+79161234567``) does not.
+#: Batch ``context`` keys that carry a version (the keys ``ingest.CONTEXT_KEYS``
+#: knows). A dotted version (``2.4.1``, ``10.0.19045.1234``,
+#: ``1.2.3 (4567)``) and a bare build number (``20241215``, ``1234567``) have
+#: the phone SHAPE, so in these fields only the email heuristic applies to a
+#: value that reads as a version. A phone written as a version (dots only,
+#: or digits only) passes; one written any other way (``+79161234567``,
+#: ``8 (916) 123-45-67``) does not.
 VERSION_FIELDS = ("app_version", "os_version", "sdk")
-_VERSION_RE = re.compile(r"^v?\d+(\.\d+)+([-+ _(].*)?$")
+_VERSION_RE = re.compile(r"^v?\d+((\.\d+)+([-+ _(].*)?)?$")
+
+#: A contiguous digit run this long inside a name or a path segment is
+#: treated as a phone number. Phone numbers in national or E.164 form carry
+#: 10 to 15 digits (a Russian mobile is 10 after the trunk prefix, 11 with
+#: it); route ids of up to 9 digits stay legal. A 10+ digit database id in a
+#: concrete path is refused: clients send route PATTERNS (``/users/:id``),
+#: which is the ingest contract.
+PHONE_DIGITS_MIN = 10
+_DIGIT_RUN_RE = re.compile(r"\d{%d,}" % PHONE_DIGITS_MIN)
+_SEGMENT_SPLIT_RE = re.compile(r"[/:?#&=]")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _segment_looks_like_phone(segment: str) -> bool:
+    segment = segment.strip()
+    if not segment or _UUID_RE.match(segment):
+        return False
+    if _DIGIT_RUN_RE.search(segment):
+        return True
+    digits = len(re.sub(r"\D", "", segment))
+    return digits >= PHONE_DIGITS_MIN and bool(_PHONE_SHAPE_RE.match(segment))
 
 
 def label_looks_like_pii(value, *, field: str) -> bool:
@@ -133,10 +158,15 @@ def label_looks_like_pii(value, *, field: str) -> bool:
 
     The configured ``PII_GUARD`` judges the whole string (its email check is
     a search, so ``search:someone@example.com`` and
-    ``/users/someone@example.com/profile`` are caught). Two refinements:
-    version fields are judged as versions (above), and a page path segment
-    that starts with ``+`` is judged on its own (``/users/+79161234567`` —
-    a route id never starts with ``+``).
+    ``/users/someone@example.com/profile`` are caught). Refinements:
+
+    - version fields are judged as versions (above);
+    - a name, a page path or a source is also judged per segment (split on
+      ``/ : ? # & =``): a segment that starts with ``+`` goes to the guard on
+      its own, and a segment holding a digit run of ``PHONE_DIGITS_MIN`` or
+      more, or phone-shaped with that many digits, is a phone
+      (``/users/89991234567``, ``/call/8 (999) 123-45-67``,
+      ``user_89991234567``). UUID segments are exempt.
     """
     text = str(value)
     if field in VERSION_FIELDS and _VERSION_RE.match(text.strip()):
@@ -144,9 +174,12 @@ def label_looks_like_pii(value, *, field: str) -> bool:
     guard = _guard()
     if guard(text):
         return True
-    if field == "page":
-        return any(segment.startswith("+") and guard(segment)
-                   for segment in text.split("/"))
+    if field in ("name", "page", "source"):
+        for segment in _SEGMENT_SPLIT_RE.split(text):
+            if segment.startswith("+") and guard(segment):
+                return True
+            if _segment_looks_like_phone(segment):
+                return True
     return False
 
 
@@ -154,20 +187,22 @@ def guard_label(value, *, path: str, field: str, redactable: bool = False,
                 mode: str | None = None):
     """Return *value*, its redaction, or raise :class:`PiiRefused`.
 
-    ``reject`` refuses. ``strip`` redacts a *redactable* label (a context
-    value) and refuses one that is not (an event name or a source: an event
-    stored under ``[redacted]`` is a different event). ``warn`` keeps it and
-    logs the path, never the value. ``off`` does nothing.
+    A *redactable* label (a batch context value) is never a reason to refuse
+    events: unless the mode is ``off`` it comes back as ``[redacted]`` in
+    every mode. A label that is not redactable (an event name, a page name,
+    a source: an event stored under ``[redacted]`` is a different event) is
+    refused in ``reject`` and ``strip`` mode, kept and logged in ``warn``
+    mode (the path, never the value). ``off`` does nothing.
     """
     mode = mode or pii_mode()
     if mode == "off" or value in (None, "") or not label_looks_like_pii(value, field=field):
         return value
+    if redactable:
+        logger.warning("analytics: PII-shaped value at %s (redacted)", path)
+        return PII_REDACTED
     if mode == "warn":
         logger.warning("analytics: PII-shaped value at %s (kept)", path)
         return value
-    if mode == "strip" and redactable:
-        logger.warning("analytics: PII-shaped value at %s (redacted)", path)
-        return PII_REDACTED
     raise PiiRefused(path)
 
 

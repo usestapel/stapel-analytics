@@ -12,11 +12,19 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
   A deployment that runs `manage.py check --deploy --fail-level WARNING`
   fails after the upgrade until it gives each client a write key and sets
   `REQUIRE_WRITE_KEY = True` (or declares the `prototype` posture stage).
-- **The PII guard now judges labels** (MODULE.md §7): an event name, a page
-  name, a per-event `source` or a batch `context` value that looks like an
-  email or a phone number refuses the event (reason `pii`) under the
-  default `PII_MODE = "reject"`. A client that put an email in an event
-  name or a route will see those events rejected in the receipt.
+- **The PII guard now judges labels** (MODULE.md §7). Under the default
+  `PII_MODE = "reject"` an event whose name, page name or per-event
+  `source` contains an email, is phone-shaped, or holds a run of 10+ digits
+  in one segment (`/users/89991234567`, `user_89991234567`) is refused:
+  the receipt lists it with reason `pii` and detail `name` / `source` (the
+  name is not echoed), and the dashboard's "Rejected by reason" table counts
+  it. A client that sends concrete paths with long numeric ids must send
+  route patterns (`/users/:id`), which was already the contract.
+- **Batch context is redacted, not refused.** A PII-shaped `context` value
+  becomes `[redacted]` and the events are accepted; the batch is counted
+  under the reason `pii_context`. Numeric builds in `app_version` /
+  `os_version` / `sdk` (`20241215`, `1234567`) are versions and pass
+  unchanged.
 - **The ingest throttle is added to the host's throttles**, not instead of
   them: a host with `DEFAULT_THROTTLE_CLASSES` keeps them on the ingest
   view, and `INGEST_THROTTLE_RATE` adds one more.
@@ -71,7 +79,9 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
   with `RETENTION_DAYS`. Never written on the request path (also under
   `BUFFER_SYNC`): their own timer writes at most one row per
   (source, reason) per `FLUSH_TIMER_SECONDS` per process (5 s when that is
-  0). Unconfigured sources count as `unknown`, at most 64 keys per window
+  0), and flushes the event store's buffer after appending them, so
+  without `BUFFER_SYNC` they still reach the table within one interval.
+  Unconfigured sources count as `unknown`, at most 64 keys per window
   (then `("unknown", "overflow")`); a forked child starts with none.
 - `INGEST_THROTTLE_RATE` (None = off): a per-client-IP DRF throttle on the
   ingest view (`stapel_analytics.throttle.IngestRateThrottle`), appended to
@@ -88,12 +98,14 @@ the permission `analytics.view_analyticsdashboard`. Requires stapel-core
 
 ### Added — privacy
 
-- The PII guard runs over event names, page names, per-event sources and
-  batch context values at ingest (reason `pii`, detail `name` / `source` /
-  `context.<key>`; the receipt does not echo a refused name). Version
-  fields are judged as versions (`2.4.1` passes, `+79161234567` does not);
-  a page path segment starting with `+` is judged on its own.
-  `privacy.guard_label` / `privacy.label_looks_like_pii`.
+- The PII guard runs over event names, page names and per-event sources at
+  ingest (reason `pii`, detail `name` / `source`; the receipt does not echo
+  a refused name), including per segment (10+ digit runs, phone-shaped
+  segments with 10+ digits, `+`-prefixed segments; UUIDs exempt). Batch
+  context values are redacted to `[redacted]` and counted as
+  `pii_context`, never refused. Version fields accept dotted versions and
+  bare build numbers. `privacy.guard_label` /
+  `privacy.label_looks_like_pii`.
 
 ### Added — checks
 

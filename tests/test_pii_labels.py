@@ -45,6 +45,12 @@ class TestRefused:
         ({"name": "/search?q=" + EMAIL, "kind": "page"}, "name"),
         ({"name": PHONE}, "name"),
         ({"name": "app.opened", "source": EMAIL}, "source"),
+        ({"name": "/users/89991234567", "kind": "page"}, "name"),
+        ({"name": "/call/8 (999) 123-45-67", "kind": "page"}, "name"),
+        ({"name": "/search?phone=79991234567", "kind": "page"}, "name"),
+        ({"name": "user_89991234567"}, "name"),
+        ({"name": "lead.call:8-999-123-45-67"}, "name"),
+        ({"name": "app.opened", "source": "client-89991234567"}, "source"),
     ])
     def test_a_pii_shaped_label_refuses_the_event(self, api_client, event, detail):
         response = post(api_client, [event, {"name": "app.opened"}])
@@ -59,17 +65,22 @@ class TestRefused:
 
     @pytest.mark.parametrize("key, value", [
         ("app_version", PHONE), ("platform", EMAIL), ("os_version", EMAIL),
-        ("sdk", f"sdk/{EMAIL}"), ("locale", PHONE),
+        ("sdk", f"sdk/{EMAIL}"), ("locale", PHONE), ("os_version", "8 (916) 123-45-67"),
     ])
-    def test_a_pii_shaped_context_value_refuses_the_batch_events(self, api_client, key, value):
+    @pytest.mark.parametrize("mode", ["reject", "strip", "warn"])
+    def test_a_pii_shaped_context_value_is_redacted_and_the_batch_kept(
+            self, api_client, settings, key, value, mode):
+        settings.STAPEL_ANALYTICS = {**settings.STAPEL_ANALYTICS, "PII_MODE": mode}
         response = post(api_client, [{"name": "app.opened"}, {"name": "app.opened"}],
                         context={"platform": "ios", key: value})
         body = response.json()
-        assert body["accepted"] == 0
-        assert {(r["reason"], r["detail"]) for r in body["rejected"]} == {
-            ("pii", f"context.{key}")}
-        assert stored() == []
-        assert counters() == {("web", "pii"): 2}
+        assert response.status_code == 202
+        assert body["accepted"] == 2 and body["rejected"] == []
+        rows = stored()
+        assert len(rows) == 2
+        assert all(row["context"][key] == "[redacted]" for row in rows)
+        assert value not in json.dumps(rows, default=str)
+        assert counters() == {("web", "pii_context"): 1}
 
     def test_the_counter_row_never_carries_the_value(self, api_client):
         post(api_client, [{"name": f"search:{EMAIL}", "source": EMAIL}])
@@ -93,15 +104,46 @@ class TestModes:
         (row,) = stored()
         assert row["context"] == {"platform": "ios", "app_version": "[redacted]"}
 
-    def test_warn_keeps_everything(self, api_client, settings):
+    def test_warn_keeps_a_name_and_still_redacts_the_context(self, api_client, settings):
         self._set(settings, "warn")
         body = post(api_client, [{"name": f"search:{EMAIL}"}],
                     context={"app_version": PHONE}).json()
         assert body["accepted"] == 1
+        assert stored()[0]["context"] == {"app_version": "[redacted]"}
 
     def test_off_does_not_judge_labels(self, api_client, settings):
         self._set(settings, "off")
-        assert post(api_client, [{"name": f"search:{EMAIL}"}]).json()["accepted"] == 1
+        body = post(api_client, [{"name": f"search:{EMAIL}"}],
+                    context={"app_version": PHONE}).json()
+        assert body["accepted"] == 1
+        assert stored()[0]["context"] == {"app_version": PHONE}
+
+
+@pytest.mark.django_db
+class TestUpgradeSafety:
+    """An upgrade from 0.8.4 must not start dropping batches over context."""
+
+    @pytest.mark.parametrize("build", ["20241215", "1234567", "4567", "2024121501"])
+    def test_a_bare_number_build_is_accepted_intact(self, api_client, build):
+        body = post(api_client, [{"name": "app.opened"}],
+                    context={"app_version": build, "os_version": build}).json()
+        assert body["accepted"] == 1 and body["rejected"] == []
+        assert stored()[0]["context"] == {"app_version": build, "os_version": build}
+        assert counters() == {}
+
+    def test_an_email_in_the_context_is_redacted_and_the_batch_accepted(self, api_client):
+        body = post(api_client, [{"name": "app.opened"}, {"name": "app.opened"}],
+                    context={"platform": EMAIL, "app_version": "2.4.1"}).json()
+        assert body["accepted"] == 2
+        assert {row["context"]["platform"] for row in stored()} == {"[redacted]"}
+        assert {row["context"]["app_version"] for row in stored()} == {"2.4.1"}
+
+    def test_names_are_still_refused(self, api_client):
+        body = post(api_client, [{"name": f"search:{EMAIL}"}, {"name": "user_89991234567"}],
+                    context={"platform": EMAIL}).json()
+        assert body["accepted"] == 0
+        assert {r["reason"] for r in body["rejected"]} == {"pii"}
+        assert counters() == {("web", "pii"): 2, ("web", "pii_context"): 1}
 
 
 #: A realistic catalog: none of it may be refused.
@@ -110,16 +152,22 @@ NAMES = [
     "checkout.step_2.completed", "app.v2.onboarding.done", "screen_view",
     "payment.completed", "listing.published", "search.performed", "identify",
     "auth.otp.requested", "feature_flag.evaluated", "push.received",
+    "report.2024_12_15.exported", "order_123456789.viewed", "device.sm-g991b.paired",
 ]
 PAGES = [
     "/", "/appeals/:id", "/appeals/:id/messages/:messageId", "/users/:userId/profile",
     "/orders/1234567", "/orders/550e8400-e29b-41d4-a716-446655440000", "/catalog/2024/12",
     "/search?q=winter+tyres", "/help/faq#contacts", "/c/:category/p/:page",
-    "/products/sku-12345678", "/en/pricing",
+    "/products/sku-12345678", "/en/pricing", "/users/123456789",
+    "/archive/2024-12-15", "/reports/2024/12/15", "/docs/v2.4.1/install",
+    "/devices/SM-G991B", "/devices/iPhone15,2", "/builds/20241215",
+    "/files/550e8400-e29b-41d4-a716-446655440000/preview",
+    "/files/12345678-1234-1234-1234-123456789012",
 ]
 VERSIONS = [
     "2.4.1", "17.2", "17.2.1", "10.0.19045.1234", "1.2.3 (4567)", "2024.12.1",
     "v3.0.0-beta.2", "14.0.0+build.20261217", "6.1.0_rc1", "1.0", "123",
+    "20241215", "1234567", "2024121501",
 ]
 PLATFORMS = ["ios", "android", "web", "macos", "windows", "linux", "ipados", "server"]
 SDKS = ["stapel-analytics-js/1.4.0", "stapel-kmp/0.12.3", "@stapel/analytics@2.1.0"]
