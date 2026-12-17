@@ -67,7 +67,12 @@ class DashboardData:
     unregistered: list = field(default_factory=list)
     refusals: list = field(default_factory=list)
     refusals_truncated: bool = False
+    #: Rows of the window that repeat an already counted (source, event_id)
+    #: — stored before write-time de-duplication, skipped here.
     duplicates: int = 0
+    #: Re-sent events the ingest did not store (write-time de-duplication),
+    #: from the counters stream.
+    duplicates_dropped: int = 0
     top_events: list = field(default_factory=list)
     top_pages: list = field(default_factory=list)
     platforms: list = field(default_factory=list)
@@ -286,7 +291,9 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
         {"source": source, "platform": platform, "app_version": version, "count": count}
         for (source, platform, version), count in platforms.most_common(top_n)
     ]
-    data.refusals, data.refusals_truncated = _refusals(start, end, cap)
+    data.refusals, data.refusals_truncated, data.duplicates_dropped = _refusals(
+        start, end, cap
+    )
 
     if steps:
         window_seconds = (
@@ -318,13 +325,16 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
 
 
 def _refusals(start, end, cap):
-    """``([{source, reason, count}], truncated)`` from the counters stream."""
-    from .store import iter_events, stats_stream_name
+    """``([{source, reason, count}], truncated, duplicates_dropped)`` from the
+    counters stream. Duplicate rows (``kind == "duplicate"``) are summed
+    apart: a re-send the ingest dropped is not a refusal."""
+    from .store import DUPLICATE_KIND, iter_events, stats_stream_name
 
     stream = stats_stream_name()
     if not stream:
-        return [], False
+        return [], False, 0
     totals: Counter = Counter()
+    dropped = 0
     rows = 0
     truncated = False
     for row in iter_events(time_range=(start, end), limit=cap + 1, reverse=True,
@@ -333,6 +343,9 @@ def _refusals(start, end, cap):
             truncated = True
             break
         rows += 1
+        if row.get("kind") == DUPLICATE_KIND:
+            dropped += int(row.get("count") or 0)
+            continue
         totals[(str(row.get("source") or "-"), str(row.get("reason") or "-"))] += int(
             row.get("count") or 0
         )
@@ -344,6 +357,7 @@ def _refusals(start, end, cap):
             )
         ],
         truncated,
+        dropped,
     )
 
 

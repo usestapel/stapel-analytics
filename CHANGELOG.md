@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.10.0] — unreleased
+
+Minor: the ingest receipt gains fields and re-sent events are no longer
+stored; both change what a client and the dashboard observe, which is a
+minor under this repo's pre-1.0 semver (a patch here is a fix with no new
+surface). No migration of this package. Requires stapel-core 0.99.3
+(unchanged); write-time de-duplication is active on a stapel-core that ships
+`eventstore.append_unique` (release order: that core first).
+
+### Added
+
+- **Write-time de-duplication of re-sent events** (`DEDUPE_EVENT_IDS`,
+  default on, env `DEDUPE_EVENT_IDS`). An event whose `(source, event_id)`
+  the stream already holds is not stored again. The answer stays 202; the
+  receipt gains `duplicate` (count) and `duplicates` (`[{index, name}]`),
+  and `accepted` counts the events stored now. A duplicate is not a
+  refusal: it is not in `rejected`, not in the refusal counters, and not
+  fanned out (the claim and the emit share the ingest transaction). The
+  same id from another source is another event; events without an id are
+  stored as before; the legacy `api/events` alias is the same view. On a
+  stapel-core without `eventstore.append_unique`, or with the setting off,
+  every copy is stored exactly as in 0.9.
+- **Duplicate counter and tile.** Dropped re-sends are counted per source in
+  `INGEST_STATS_STREAM` as `{"source", "kind": "duplicate", "count"}` rows
+  (same timer and bounds as the refusal counters, never summed with them);
+  the dashboard shows them as "Re-sent events dropped at ingest" next to
+  "Duplicate event ids", which keeps de-duplicating rows stored before the
+  upgrade at read time.
+- **`analytics.W017`**: de-duplication is on and
+  `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` is shorter than
+  `MAX_EVENT_AGE_SECONDS`.
+- `docs/schema.json` / `docs/schema.v2.json`: `IngestReceipt.duplicate`,
+  `IngestReceipt.duplicates`. The `@stapel/analytics` client reads any 2xx
+  as delivered, so no client release is needed.
+
+### Changed
+
+- **Events that carry an id are written before the 202** while
+  de-duplication is active (their claim and their row commit together, so a
+  worker killed before the commit leaves neither and the client's re-send
+  is stored). Keyless events keep the buffered path and its
+  `FLUSH_TIMER_SECONDS` loss window.
+- **`analytics.W010` and `analytics.W016` are quiet when no URL routes to
+  the collector** (`IngestView` not mounted: a feed-only service, a service
+  that records only server-side `track()` calls). Detected by walking the
+  URLconf, so a host prefix or namespace is still seen.
+
+### Fixed
+
+- **The wheel no longer ships `stapel_analytics/conftest.py`.** The repo
+  root is the package, so the test harness was installed as a module; it
+  moved to `tests/conftest.py`, which is not packaged.
+
+### Upgrade notes
+
+- Rows stored twice before the upgrade stay until retention removes them
+  (no backfill); the dashboard's read-time pass still skips them.
+- A deployment must run stapel-core's migrations (`stapel_eventstore.0002`)
+  and its `sweep_eventstore` (which prunes the claims) once it is on the
+  core that ships them.
+
 ## [0.9.0] — 2026-12-17
 
 Minor. One migration, `analytics.0007`: a proxy model (no table) that creates

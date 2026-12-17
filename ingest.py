@@ -93,6 +93,9 @@ class NormalizedEvent:
     event_id: str | None = None
     unregistered: bool = False
     context: dict = field(default_factory=dict)
+    #: Position in the ingest body (the receipt names duplicates by it).
+    #: Not stored.
+    index: int | None = None
 
     def payload(self) -> dict:
         """The event-store payload — the row as it is queried and erased.
@@ -387,6 +390,7 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
                 event_id=_clean_id(_pick(raw, "event_id", "id"), max_id),
                 unregistered=unregistered,
                 context=dict(batch_context),
+                index=index,
             )
         )
 

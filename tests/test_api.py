@@ -81,7 +81,8 @@ class TestIngestEndpoint:
 
     def test_an_empty_batch_is_accepted(self, api_client):
         assert api_client.post(INGEST, {"events": []}, format="json").json() == {
-            "accepted": 0, "rejected": [], "unregistered": [], "source": "web"
+            "accepted": 0, "rejected": [], "unregistered": [], "source": "web",
+            "duplicate": 0, "duplicates": [],
         }
 
     def test_ingest_needs_no_authentication(self, api_client):

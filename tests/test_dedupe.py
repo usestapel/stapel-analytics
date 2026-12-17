@@ -1,0 +1,370 @@
+"""Write-time de-duplication of re-sent events (``DEDUPE_EVENT_IDS``).
+
+The store half is stapel-core's ``eventstore.append_unique``. On a core that
+has it, every test here runs against it. On an older core (this package's
+floor predates it) the receipt/fan-out/counter tests run against
+:class:`StandIn`, an in-process stand-in with the same contract, and the
+tests that are about the store's transaction or its claim table — rollback,
+a crash between claim and append, concurrency, retention — skip; set
+``STAPEL_ANALYTICS_REQUIRE_CORE_DEDUPE=1`` to make that skip a failure.
+"""
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+import pytest
+from django.db import connection, connections
+from django.utils import timezone
+
+from stapel_analytics import checks, dashboard, services, store
+
+DECLARED = {"EVENTS": {"a.b": {"description": "x"}, "c.d": {"description": "y"}}}
+INGEST = "/analytics/api/v1/events"
+LEGACY = "/analytics/api/events"
+REAL_CORE = store.dedupe_available()
+
+
+@dataclass
+class _Result:
+    stored: list = field(default_factory=list)
+    duplicates: list = field(default_factory=list)
+
+
+class StandIn:
+    """``eventstore.append_unique``'s contract, for a core that lacks it."""
+
+    def __init__(self):
+        self.claimed: set = set()
+
+    def __call__(self, events, keys, *, now=None):
+        from stapel_core import eventstore
+
+        result = _Result()
+        for index, (event, key) in enumerate(zip(events, keys)):
+            if key is None:
+                result.stored.append(index)
+                continue
+            triple = (event.stream, *key)
+            if triple in self.claimed:
+                result.duplicates.append(index)
+            else:
+                self.claimed.add(triple)
+                result.stored.append(index)
+        eventstore.append_batch([events[i] for i in result.stored])
+        return result
+
+
+@pytest.fixture(autouse=True)
+def _declared(settings):
+    settings.STAPEL_ANALYTICS = dict(DECLARED)
+
+
+@pytest.fixture(autouse=True)
+def append_unique(monkeypatch):
+    """The real core API when installed, the stand-in otherwise."""
+    if REAL_CORE:
+        yield "core"
+        return
+    from stapel_core import eventstore
+
+    monkeypatch.setattr(eventstore, "append_unique", StandIn(), raising=False)
+    yield "stand-in"
+
+
+@pytest.fixture
+def real_core():
+    if not REAL_CORE:
+        message = ("needs a stapel-core with eventstore.append_unique (the "
+                   "claim table and its transaction are the subject)")
+        if os.environ.get("STAPEL_ANALYTICS_REQUIRE_CORE_DEDUPE"):
+            pytest.fail(message)
+        pytest.skip(message)
+
+
+def _now_ms(delta=timedelta()):
+    return int((timezone.now() + delta).timestamp() * 1000)
+
+
+def _event(eid, name="a.b", **extra):
+    row = {"kind": "track", "name": name, "ts": _now_ms(), "props": {}}
+    if eid is not None:
+        row["id"] = eid
+    row.update(extra)
+    return row
+
+
+def _stored_ids():
+    return sorted(
+        (row.get("source"), row.get("event_id")) for row in store.iter_events()
+    )
+
+
+@pytest.mark.django_db
+class TestReceipt:
+    def test_the_same_batch_twice_stores_one_copy(self, api_client):
+        body = {"events": [_event("e1"), _event("e2", name="c.d")]}
+        first = api_client.post(INGEST, body, format="json")
+        second = api_client.post(INGEST, body, format="json")
+        assert first.status_code == second.status_code == 202
+        assert first.json()["accepted"] == 2 and first.json()["duplicate"] == 0
+        assert second.json()["accepted"] == 0
+        assert second.json()["duplicate"] == 2
+        assert second.json()["duplicates"] == [
+            {"index": 0, "name": "a.b"}, {"index": 1, "name": "c.d"},
+        ]
+        assert second.json()["rejected"] == []
+        assert _stored_ids() == [("web", "e1"), ("web", "e2")]
+
+    def test_a_mixed_batch_stores_only_the_new_events(self):
+        services.record_batch({"events": [_event("e1")]})
+        result = services.record_batch(
+            {"events": [_event("new"), _event("e1"), _event(None, ts="bad")]}
+        )
+        assert result["accepted"] == 1
+        assert result["duplicates"] == [{"index": 1, "name": "a.b"}]
+        assert [r["index"] for r in result["rejected"]] == [2]
+        assert _stored_ids() == [("web", "e1"), ("web", "new")]
+
+    def test_the_same_id_from_another_source_is_another_event(self):
+        services.record_batch({"events": [_event("e1", source="ios")]})
+        result = services.record_batch({"events": [_event("e1", source="android")]})
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+        assert _stored_ids() == [("android", "e1"), ("ios", "e1")]
+
+    def test_a_resend_with_another_client_timestamp_is_a_duplicate(self):
+        # The second copy's clock runs ahead and is replaced by server time:
+        # a different ts (the event table's partition key), the same event.
+        services.record_batch({"events": [_event("e1", ts=_now_ms(-timedelta(hours=3)))]})
+        result = services.record_batch({"events": [_event("e1", ts=_now_ms(timedelta(days=2)))]})
+        assert result["duplicate"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_the_snake_case_event_id_is_the_same_key(self):
+        services.record_batch({"events": [_event("e1")]})
+        result = services.record_batch({"events": [_event(None, event_id="e1")]})
+        assert result["duplicate"] == 1
+
+    def test_events_without_an_id_are_stored_as_before(self):
+        body = {"events": [_event(None), _event(None)]}
+        services.record_batch(body)
+        result = services.record_batch(body)
+        assert result["accepted"] == 2 and result["duplicate"] == 0
+        assert len(list(store.iter_events())) == 4
+
+    def test_the_legacy_alias_drops_duplicates_too(self, api_client):
+        body = {"events": [_event("e1")]}
+        api_client.post(LEGACY, body, format="json")
+        second = api_client.post(INGEST, body, format="json")
+        third = api_client.post(LEGACY, body, format="json")
+        assert second.json()["duplicate"] == third.json()["duplicate"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_the_setting_switches_it_off(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+        body = {"events": [_event("e1")]}
+        services.record_batch(body)
+        result = services.record_batch(body)
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+        assert len(list(store.iter_events())) == 2
+
+    def test_the_setting_reads_the_environment(self, monkeypatch, settings):
+        settings.STAPEL_ANALYTICS = dict(DECLARED)
+        monkeypatch.setenv("DEDUPE_EVENT_IDS", "false")
+        from stapel_analytics.conf import analytics_settings
+
+        analytics_settings.reload()
+        try:
+            assert store.dedupe_enabled() is False
+        finally:
+            monkeypatch.delenv("DEDUPE_EVENT_IDS")
+            analytics_settings.reload()
+
+
+@pytest.mark.django_db
+class TestFanOut:
+    def test_duplicates_are_not_fanned_out(self, recording_adapter):
+        body = {"events": [_event("e1"), _event("e2")]}
+        services.record_batch(body)
+        services.record_batch({"events": [_event("e2"), _event("e3")]})
+        services.record_batch(body)
+        fanned = [e.get("event_id") for call in recording_adapter for e in call["events"]]
+        assert sorted(fanned) == ["e1", "e2", "e3"]
+
+
+@pytest.mark.django_db
+class TestCounters:
+    def test_a_duplicate_is_counted_apart_from_refusals(self):
+        body = {"events": [_event("e1"), _event("e2")]}
+        services.record_batch(body)
+        services.record_batch(body)
+        assert store._stats_pending == {}
+        assert store._dup_pending == {"web": 2}
+        store.flush_refusals()
+        start = timezone.now() - timedelta(hours=1)
+        refusals, truncated, dropped = dashboard._refusals(start, timezone.now(), 100)
+        assert refusals == [] and truncated is False
+        assert dropped == 2
+
+    def test_the_dashboard_tile_shows_write_time_duplicates(self):
+        body = {"events": [_event("e1")]}
+        services.record_batch(body)
+        services.record_batch(body)
+        services.record_batch({"events": [_event("x", ts="bad")]})
+        store.flush_refusals()
+        data = dashboard.compute("7d")
+        assert data.duplicates_dropped == 1
+        assert data.duplicates == 0  # nothing stored twice: read-time pass is idle
+        assert [(r["reason"], r["count"]) for r in data.refusals] == [("invalid_ts", 1)]
+
+    def test_an_unknown_source_is_bounded_like_a_refusal(self):
+        services.record_batch({"events": [_event("e1", source="junk-1")]})
+        services.record_batch({"events": [_event("e1", source="junk-1")]})
+        assert store._dup_pending == {"unknown": 1}
+
+
+@pytest.mark.django_db
+class TestOlderCore:
+    def test_without_the_api_every_copy_is_stored_and_nothing_breaks(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.delattr(eventstore, "append_unique", raising=False)
+        assert store.dedupe_available() is False
+        body = {"events": [_event("e1")]}
+        first = services.record_batch(body)
+        second = services.record_batch(body)
+        assert first["accepted"] == second["accepted"] == 1
+        assert second["duplicate"] == 0 and second["duplicates"] == []
+        assert len(list(store.iter_events())) == 2
+        assert checks.check_claim_retention(None) == []
+
+    def test_inversion_the_guard_is_what_keeps_an_older_core_working(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.delattr(eventstore, "append_unique", raising=False)
+        monkeypatch.setattr(store, "dedupe_available", lambda: True)
+        with pytest.raises(AttributeError):
+            services.record_batch({"events": [_event("e1")]})
+
+
+@pytest.mark.django_db
+class TestChecks:
+    def test_w010_is_quiet_when_the_collector_is_not_mounted(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "REQUIRE_WRITE_KEY": True}
+        assert [m.id for m in checks.check_write_keys(None)] == ["analytics.W010"]
+        settings.ROOT_URLCONF = "stapel_analytics.urls_feed"
+        assert checks.check_write_keys(None) == []
+
+    def test_w016_is_quiet_when_the_collector_is_not_mounted(self, settings):
+        assert [m.id for m in checks.check_write_key_in_production(None)] == ["analytics.W016"]
+        settings.ROOT_URLCONF = "stapel_analytics.urls_feed"
+        assert checks.check_write_key_in_production(None) == []
+
+    def test_w010_sees_the_legacy_alias_alone(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "REQUIRE_WRITE_KEY": True}
+        settings.ROOT_URLCONF = __name__
+        assert [m.id for m in checks.check_write_keys(None)] == ["analytics.W010"]
+
+    def test_w017_when_claims_expire_before_events_do(self, settings, real_core):
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": True, "CLAIM_RETENTION_DAYS": 3}
+        assert [m.id for m in checks.check_claim_retention(None)] == ["analytics.W017"]
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": True}
+        assert checks.check_claim_retention(None) == []
+
+
+def _legacy_only_patterns():
+    from django.urls import path
+
+    from stapel_analytics.views import IngestView
+
+    return [path("api/events", IngestView.as_view())]
+
+
+urlpatterns = _legacy_only_patterns()
+
+
+# ── the store's transaction (real core only) ─────────────────────────
+
+
+class Crash(Exception):
+    pass
+
+
+@pytest.mark.django_db(transaction=True)
+class TestTransaction:
+    def test_a_crash_between_claim_and_append_stores_the_resend(self, real_core, monkeypatch):
+        from stapel_core import eventstore
+
+        def crash(batch):
+            raise Crash()
+
+        monkeypatch.setattr(eventstore, "_flush_batch", crash)
+        body = {"events": [_event("e1"), _event("e2")]}
+        with pytest.raises(Crash):
+            services.record_batch(body)
+        monkeypatch.undo()
+        retry = services.record_batch(body)
+        assert retry["accepted"] == 2 and retry["duplicate"] == 0
+        assert _stored_ids() == [("web", "e1"), ("web", "e2")]
+
+    def test_a_failed_announcement_releases_the_claims(self, real_core, monkeypatch):
+        def fail(normalized):
+            raise Crash()
+
+        monkeypatch.setattr(services, "_announce", fail)
+        body = {"events": [_event("e1")]}
+        with pytest.raises(Crash):
+            services.record_batch(body)
+        monkeypatch.undo()
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_after_the_claim_window_the_same_id_is_accepted_again(self, real_core):
+        from stapel_core import eventstore
+
+        body = {"events": [_event("e1")]}
+        services.record_batch(body)
+        assert services.record_batch(body)["duplicate"] == 1
+        # Documented window: STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"], pruned
+        # by sweep_eventstore. Pruned here as if that window had passed.
+        assert eventstore.prune_claims(older_than=timezone.now() + timedelta(seconds=1)) == 1
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    os.environ.get("STAPEL_TEST_DB", "").lower() != "postgres",
+    reason="needs a real Postgres (concurrent ingest requests)",
+)
+def test_concurrent_identical_batches_store_one_copy(real_core):
+    ids = [f"c{n}" for n in range(40)]
+    body = {"events": [_event(i) for i in ids]}
+    workers = 5
+    barrier = threading.Barrier(workers)
+    receipts, errors = [], []
+    lock = threading.Lock()
+
+    def ingest():
+        try:
+            barrier.wait(10)
+            receipt = services.record_batch(body)
+            with lock:
+                receipts.append(receipt)
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=ingest) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert connection.vendor == "postgresql"
+    assert sum(r["accepted"] for r in receipts) == len(ids)
+    assert sum(r["duplicate"] for r in receipts) == len(ids) * (workers - 1)
+    assert sorted(i for _, i in _stored_ids()) == sorted(ids)

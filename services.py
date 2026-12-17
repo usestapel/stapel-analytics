@@ -73,45 +73,63 @@ def record_batch(body: dict) -> dict:
     """Record one ingest body. Returns the receipt the caller answers with.
 
     ``{"accepted": int, "rejected": [{index, name, reason, detail}],
+    "duplicate": int, "duplicates": [{index, name}],
     "unregistered": [name, ...], "source": str}``.
 
     Partial acceptance is deliberate (see ``ingest.normalize_batch``): the
     facade retries a batch until it gives up and DROPS all of it, so
     condemning twenty good events for one bad one loses nineteen.
+
+    ``accepted`` counts the events stored now. An event whose
+    ``(source, event_id)`` is already stored — a client re-sending a batch
+    whose answer it never got — is listed under ``duplicates`` instead: not
+    stored again, not a refusal (the re-send succeeded; idempotent by
+    default), and counted separately from the refusal counters.
     """
-    from .store import record_refusal
+    from .store import record_duplicates, record_refusal
 
     source = check_write_key(body)
     normalized, rejections = normalize_batch(body, default_source=source)
-    accepted = _persist(normalized)
+    stored, duplicates = _persist(normalized)
     reasons: dict[str, int] = {}
     for rejection in rejections:
         reasons[rejection.reason] = reasons.get(rejection.reason, 0) + 1
     for reason, count in sorted(reasons.items()):
         record_refusal(source, reason, count)
+    by_source: dict[str, int] = {}
+    for event in duplicates:
+        by_source[event.source] = by_source.get(event.source, 0) + 1
+    for event_source, count in sorted(by_source.items()):
+        record_duplicates(event_source, count)
     return {
-        "accepted": accepted,
+        "accepted": len(stored),
         "rejected": [rejection.as_dict() for rejection in rejections],
+        "duplicate": len(duplicates),
+        "duplicates": [{"index": e.index, "name": e.name} for e in duplicates],
         "unregistered": sorted({e.name for e in normalized if e.unregistered}),
         "source": source,
     }
 
 
-def _persist(normalized: list) -> int:
-    """Append to the store and announce, atomically.
+def _persist(normalized: list) -> tuple[list, list]:
+    """Store and announce, atomically; return ``(stored, duplicates)``.
 
     The emit sits INSIDE the transaction on purpose (outbox discipline): the
     announcement leaves iff the rows committed, so fan-out can never mirror
     a batch the store does not have — nor stay silent about one it does.
+    The ids are claimed in the same transaction (``store.append_unique``),
+    so the announcement, and every adapter behind it, carries only the
+    events stored now: a duplicate is not fanned out a second time.
     """
-    from .store import append
+    from .store import append_unique
 
     if not normalized:
-        return 0
+        return [], []
     with transaction.atomic():
-        count = append(normalized)
-        _announce(normalized)
-    return count
+        stored, duplicates = append_unique(normalized)
+        if stored:
+            _announce(stored)
+    return stored, duplicates
 
 
 def _announce(normalized: list) -> None:

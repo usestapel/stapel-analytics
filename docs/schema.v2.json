@@ -1360,6 +1360,16 @@
           },
           "source": {
             "type": "string"
+          },
+          "duplicate": {
+            "type": "integer"
+          },
+          "duplicates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {}
+            }
           }
         },
         "required": [

@@ -215,12 +215,45 @@ one a native client generator reads), emitted by `make contract`.
 **Answer: 202 with a receipt**, even when some events were refused.
 
 ```json
-{"accepted": 19,
+{"accepted": 18,
  "rejected": [{"index": 7, "name": "checkout.paid", "reason": "pii",
                "detail": "props.contact"}],
+ "duplicate": 1,
+ "duplicates": [{"index": 3, "name": "listing.published"}],
  "unregistered": ["checkout.paid"],
  "source": "web"}
 ```
+
+**A re-sent event is a success, not a refusal** (0.10.0). Clients deliver at
+least once: a batch whose answer was lost (network error after the write, a
+page killed with the request in flight) is sent again with the same event
+ids. An event whose `(source, event_id)` the stream already holds is not
+stored again; it is listed under `duplicates` (`index` in the request body,
+`name`) and counted in `duplicate`, and the answer is still 202. `accepted`
+counts the events stored now. The id is the event's `event_id` or the
+facade's `id`; the source is the event's `source` or the batch's. The same
+id from another source is another event. Events without an id (server-side
+producers, old clients) are stored as before. Duplicates are not fanned out
+(§8) and are not refusal counters; they have their own counter (§11).
+
+Mechanism: stapel-core's `eventstore.append_unique` (core ≥ the release
+that ships it). In `services._persist`, inside the ingest transaction, the
+store claims the batch's keys in an unpartitioned claim table (one
+`INSERT … ON CONFLICT DO NOTHING RETURNING`) and writes the newly claimed
+events through, in the same transaction as the outbox emit. A worker killed
+before the commit leaves neither claim nor row, so the client's re-send is
+stored; killed after it, the re-send is a duplicate. Keyed events are
+therefore written before the 202 rather than buffered; keyless ones still
+go through the buffer. The claim is kept for
+`STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` (default 7 = the default
+`MAX_EVENT_AGE_SECONDS`; `analytics.W017` fires when it is shorter) and is
+pruned by core's `sweep_eventstore`; a re-send after that window is refused
+as `too_old` unless its timestamp was replaced by server time (a client
+clock ahead of the server), in which case it is stored again.
+`DEDUPE_EVENT_IDS = False` switches it off. On a stapel-core without
+`append_unique` the package keeps the 0.9 behaviour (every copy stored)
+and never fails. Rows stored twice before the upgrade stay; the dashboard
+still skips them at read time (§11).
 
 Partial acceptance is deliberate. The facade retries a batch until its ladder
 gives up and DROPS all twenty events, so condemning nineteen good ones for
@@ -926,6 +959,7 @@ value.
 | `INGEST_AUTHENTICATION` | `[]` | authenticator dotted paths for the ingest view only |
 | `MAX_CLOCK_SKEW_SECONDS` | `300` | a clock further ahead is corrected to server time |
 | `MAX_EVENT_AGE_SECONDS` | `604800` | older events are refused as a stale replay; `0` disables |
+| `DEDUPE_EVENT_IDS` | `True` | store an event whose `(source, event_id)` is already stored at most once (receipt `duplicates`, §4); env `DEDUPE_EVENT_IDS`; a no-op on a stapel-core without `eventstore.append_unique` |
 | `INGEST_THROTTLE_RATE` | `None` | per-client-IP DRF rate for the ingest view (`"120/min"`); `None` = off |
 | `INGEST_STATS_STREAM` | `"analytics.ingest"` | stream of the refusal counters (§11); `None` = not recorded |
 | `FLUSH_TIMER_SECONDS` | `5.0` | upper bound on buffer residence of accepted events in one process; `0` = no timer |
@@ -993,13 +1027,14 @@ CODE, so they are never readable from an environment variable.
 | `analytics.W007` | Warning | the comm bridge targets unregistered events |
 | `analytics.W008` | Warning | `USER_HASH_SALT` is set (the join breaks) |
 | `analytics.W009` | Warning | `analytics` is not in `STAPEL_GDPR["DATA_OWNERS"]` |
-| `analytics.W010` | Warning | `REQUIRE_WRITE_KEY` on with no `WRITE_KEYS` |
+| `analytics.W010` | Warning | `REQUIRE_WRITE_KEY` on with no `WRITE_KEYS`; silent when no URL routes to the collector (`IngestView` not mounted, e.g. a feed-only service) |
 | `analytics.W011` | Warning | click conversions are queued and the Google Ads credentials are incomplete |
 | `analytics.W012` | Warning | the conversion feed is on, no name map is set, and its conversion name is empty or still the placeholder |
 | `analytics.W014` | Warning | database check: the feed is on and outbox rows carry a conversion action missing from `CONVERSION_FEED_CONVERSION_NAMES` (held back) |
 | `analytics.W013` | Warning | `ATTRIBUTION_COOKIE['NAME']` is set and `AttributionCookieMiddleware` is not in `MIDDLEWARE` |
 | `analytics.W015` | Warning | the host set `DASHBOARD_ENABLED` itself (settings dict, flat setting or environment) and no event is declared: the funnel builder is empty and every track counts as unregistered. With the default value W001 alone reports the missing catalog (its hint names the dashboard) |
-| `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when `REQUIRE_WRITE_KEY` is on or the stapel-core posture declares the `prototype` stage. New in 0.9.0: a deployment running `check --deploy --fail-level WARNING` fails until it sets write keys |
+| `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when `REQUIRE_WRITE_KEY` is on or the stapel-core posture declares the `prototype` stage. New in 0.9.0: a deployment running `check --deploy --fail-level WARNING` fails until it sets write keys. Silent, like W010, when the collector is not mounted |
+| `analytics.W017` | Warning | write-time de-duplication is on and `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` is shorter than `MAX_EVENT_AGE_SECONDS` (a re-send arriving in between is stored twice) |
 
 ---
 
@@ -1181,8 +1216,11 @@ walk of the window (`DASHBOARD_PAGE_SIZE` rows per keyset page), capped at
 `DASHBOARD_MAX_EVENTS` rows, every tile computed from that walk in Python.
 A capped walk drops the OLDEST part of the window and the page shows a
 "window truncated" banner naming the cut-off time. Duplicate event ids are
-removed at read time by `(source, event_id)` (no write-path dedupe). A
-second, small walk reads the refusal counters. The result is cached for
+removed at read time by `(source, event_id)`: since 0.10.0 the ingest drops
+them at write time (§4), so the read-time pass only catches rows stored
+before that (or with `DEDUPE_EVENT_IDS` off) and is removable once they age
+out. A second, small walk reads the refusal counters and the write-time
+duplicate counter ("Re-sent events dropped at ingest"). The result is cached for
 `DASHBOARD_CACHE_SECONDS` per (window, funnel steps, active time zone,
 package version); `?refresh=1` recomputes. A cache miss is single-flight per
 process: one request computes a key, concurrent ones wait and read its
@@ -1246,6 +1284,12 @@ bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
   stream is purged by `purge_analytics` with `RETENTION_DAYS`. A 429 from a
   throttle in front of this service (an edge proxy, a host middleware) is
   invisible here.
+- **Duplicate counter.** Events the ingest did not store because their
+  `(source, event_id)` already was (§4) are counted per source in the same
+  stream, same timer and bounds, as rows `{"source", "kind": "duplicate",
+  "count"}` (no `reason`). They are not refusals and the refusal tile never
+  sums them; the dashboard shows them as "Re-sent events dropped at ingest"
+  next to the read-time "Duplicate event ids" tile.
 - **Throttle.** `INGEST_THROTTLE_RATE = "120/min"` adds a per-client-IP DRF
   throttle (`stapel_analytics.throttle.IngestRateThrottle`) to the ingest
   view, AFTER the host's own `DEFAULT_THROTTLE_CLASSES` (they keep applying;
@@ -1261,7 +1305,11 @@ bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
     counts on its own (the effective limit is rate x workers); use a shared
     cache (Redis, Memcached, the database cache) for the throttle and for
     the dashboard cache, which otherwise computes once per worker.
-- **Buffer residence.** `STAPEL_EVENTSTORE["BUFFER_SYNC"] = True` writes
+- **Buffer residence.** Events that carry an id are written before the 202
+  whenever write-time de-duplication is active (§4): their claim and their
+  row commit together, so no buffer holds them. The rest of this item
+  applies to keyless events, and to every event with dedupe off.
+  `STAPEL_EVENTSTORE["BUFFER_SYNC"] = True` writes
   every accepted batch before the 202 (one bulk INSERT per batch; loss
   window on a killed worker: none). Without it, the event store buffers
   writes per process, and this module arms a one-shot timer on each

@@ -331,19 +331,53 @@ def check_gdpr_owner_declared(app_configs, **kwargs):
     )]
 
 
+def _ingest_mounted() -> bool:
+    """Whether the root URLconf routes any path to the collector.
+
+    Walks the resolved URL patterns for a view built from ``IngestView``
+    (the v1 route and the legacy alias are both that view), so a host that
+    mounts the package under its own prefix or namespace is still seen. A
+    URLconf that cannot be loaded counts as mounted: a check that cannot
+    tell keeps warning rather than going quiet.
+    """
+    from django.urls import URLResolver, get_resolver
+
+    from .views import IngestView
+
+    def walk(patterns) -> bool:
+        for pattern in patterns:
+            if isinstance(pattern, URLResolver):
+                if walk(pattern.url_patterns):
+                    return True
+                continue
+            view_class = getattr(pattern.callback, "view_class", None)
+            if isinstance(view_class, type) and issubclass(view_class, IngestView):
+                return True
+        return False
+
+    try:
+        return walk(get_resolver().url_patterns)
+    except Exception:  # noqa: BLE001 — an unloadable URLconf is reported elsewhere
+        return True
+
+
 @checks.register(checks.Tags.security)
 def check_write_keys(app_configs, **kwargs):
     """W010 — write keys are required and none are configured.
 
     Every ingest request answers 401 and the frontend's offline buffer fills
     until it drops. The endpoint is up, the frontend is correct, and nothing
-    is ever recorded.
+    is ever recorded. Quiet when no URL routes to the collector: a service
+    that mounts only the feed or records server-side ``track()`` calls has
+    no ingest request to refuse.
     """
     from .conf import analytics_settings
 
     if not analytics_settings.REQUIRE_WRITE_KEY:
         return []
     if analytics_settings.WRITE_KEYS:
+        return []
+    if not _ingest_mounted():
         return []
     return [checks.Warning(
         "STAPEL_ANALYTICS['REQUIRE_WRITE_KEY'] is on but WRITE_KEYS is empty — "
@@ -619,6 +653,8 @@ def check_write_key_in_production(app_configs, **kwargs):
 
     if analytics_settings.REQUIRE_WRITE_KEY:
         return []
+    if not _ingest_mounted():
+        return []
     try:
         from stapel_core.django.presets import stage
     except ImportError:  # pragma: no cover - older core without postures
@@ -637,8 +673,43 @@ def check_write_key_in_production(app_configs, **kwargs):
     )]
 
 
+@checks.register(checks.Tags.compatibility)
+def check_claim_retention(app_configs, **kwargs):
+    """W017 — duplicates are dropped for a shorter time than events are taken.
+
+    The store forgets a claimed event id after
+    ``STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]``; the ingest accepts an event
+    up to ``MAX_EVENT_AGE_SECONDS`` old. With the claim window shorter, a
+    re-send that arrives between the two is stored a second time.
+    """
+    from .conf import analytics_settings
+    from .store import dedupe_enabled
+
+    if not dedupe_enabled():
+        return []
+    try:
+        from stapel_core.eventstore.conf import eventstore_settings
+
+        claim_days = float(eventstore_settings.CLAIM_RETENTION_DAYS)
+        max_age = float(analytics_settings.MAX_EVENT_AGE_SECONDS or 0)
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if not max_age or claim_days * 86400 >= max_age:
+        return []
+    return [checks.Warning(
+        f"STAPEL_EVENTSTORE['CLAIM_RETENTION_DAYS'] ({claim_days:g} days) is "
+        f"shorter than STAPEL_ANALYTICS['MAX_EVENT_AGE_SECONDS'] "
+        f"({max_age / 86400:g} days): a client re-send arriving in between is "
+        "stored twice.",
+        hint="Raise CLAIM_RETENTION_DAYS to at least MAX_EVENT_AGE_SECONDS, or "
+             "lower MAX_EVENT_AGE_SECONDS.",
+        id="analytics.W017",
+    )]
+
+
 __all__ = [
     "check_adapters",
+    "check_claim_retention",
     "check_attribution_middleware",
     "check_bridge_targets",
     "check_conversion_feed_actions_mapped",
