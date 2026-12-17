@@ -746,6 +746,13 @@ def test_inside_a_callers_transaction_the_failure_is_the_callers(monkeypatch):
 _RAW_IDS = ("dev-A", "sess-1", "1755000000000-1", "srv-evt-1")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_legacy_probe():
+    store.reset_legacy_probe()
+    yield
+    store.reset_legacy_probe()
+
+
 def _claim_rows():
     from stapel_core.django.eventstore.models import EventIdClaim
 
@@ -810,11 +817,17 @@ class TestClaimDigest:
         result = services.record_batch({"anon_id": "dev-A", "events": [event]})
         assert result["duplicate"] == 1 and len(_claim_rows()) == 1
 
-    def test_the_dashboard_still_collapses_stored_rows(self):
+    def test_the_dashboard_still_collapses_stored_rows(self, settings):
         """Read-time keys come from event rows, not from the claim table."""
-        a = ingest.dedupe_key(source="web", event_id="e1", anon_id="dev-A")
-        assert a == ingest.dedupe_key(source="web", event_id="e1", anon_id="dev-A")
-        assert a != ingest.dedupe_key(source="web", event_id="e1", anon_id="dev-B")
+        settings.STAPEL_ANALYTICS = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+        event = _event("1755000000000-1")
+        for _ in range(2):  # a real stored re-send, no claim involved
+            services.record_batch({"anon_id": "dev-A", "events": [event]})
+        services.record_batch({"anon_id": "dev-B", "events": [event]})
+        assert len(list(store.iter_events())) == 3
+        data = dashboard.compute("7d")
+        assert data.totals["events"] == 2
+        assert data.duplicates == 1
 
 
 @pytest.mark.django_db
@@ -920,3 +933,85 @@ class TestLegacyClaims:
         _plant_legacy_claim("g:srv-evt-1", source="server")
         services.record_batch({"anon_id": "dev-A", "events": [_event("e1")]})
         assert checks.check_clear_claims(None) == []
+
+
+@pytest.mark.django_db
+class TestLegacyProbe:
+    """TRANSITION(0.11.0): the per-process cache of "no old rows remain"."""
+
+    def _batch(self, n=3):
+        from stapel_analytics.ingest import normalize_batch
+
+        events, _ = normalize_batch(
+            {"anon_id": "dev-A", "events": [_event(f"e{i}") for i in range(n)]}
+        )
+        return events, [e.dedupe_key() for e in events]
+
+    def test_a_clean_stream_costs_one_probe_then_no_query(self, real_core, django_assert_num_queries):
+        events, keys = self._batch()
+        with django_assert_num_queries(1):  # the probe
+            assert store.legacy_claimed(store.stream_name(), events, keys) == set()
+        with django_assert_num_queries(0):  # trusted for the window
+            assert store.legacy_claimed(store.stream_name(), events, keys) == set()
+
+    def test_rows_found_keep_the_lookup_on(self, real_core, django_assert_num_queries):
+        _plant_legacy_claim("a5:dev-A:other")
+        events, keys = self._batch()
+        store.legacy_claimed(store.stream_name(), events, keys)
+        with django_assert_num_queries(2):  # probe + lookup, every batch
+            store.legacy_claimed(store.stream_name(), events, keys)
+
+    def test_the_probe_is_repeated_after_the_window(self, real_core, monkeypatch):
+        events, keys = self._batch()
+        store.legacy_claimed(store.stream_name(), events, keys)
+        _plant_legacy_claim("a5:dev-A:e0")  # a late 0.10.0 node
+        assert store.legacy_claimed(store.stream_name(), events, keys) == set()
+        clock = store.time.monotonic() + store.LEGACY_REPROBE_SECONDS + 1
+        monkeypatch.setattr(store.time, "monotonic", lambda: clock)
+        assert store.legacy_claimed(store.stream_name(), events, keys) == {0}
+
+    def test_the_purge_resets_the_probe(self, real_core):
+        from django.core.management import call_command
+
+        _plant_legacy_claim("a5:dev-A:e0")
+        events, keys = self._batch()
+        assert store.legacy_claimed(store.stream_name(), events, keys) == {0}
+        call_command("analytics_purge_clear_claims")
+        assert store.legacy_claimed(store.stream_name(), events, keys) == set()
+
+    def test_w019_is_a_deploy_check(self):
+        from django.core.checks.registry import registry
+
+        assert checks.check_clear_claims in registry.deployment_checks
+        assert checks.check_clear_claims not in registry.registered_checks
+
+
+@pytest.mark.skipif(
+    os.environ.get("STAPEL_TEST_DB", "").lower() != "postgres",
+    reason="the plan is PostgreSQL's",
+)
+@pytest.mark.django_db
+def test_the_legacy_lookup_uses_the_claim_index(real_core):
+    from django.db import connection as conn
+
+    _plant_legacy_claim("a5:dev-A:e0")
+    with conn.cursor() as cursor:
+        cursor.execute("ANALYZE")
+    model, alias = store._claim_model_and_alias()
+
+    def index_condition(**extra):
+        queryset = model.objects.using(alias).filter(
+            stream=store.stream_name(), event_id__in={"a5:dev-A:e0"}, **extra,
+        ).values_list("source", "event_id")
+        sql, params = queryset.query.sql_with_params()
+        with conn.cursor() as cursor:
+            cursor.execute("SET enable_seqscan = off")
+            cursor.execute("EXPLAIN " + sql, params)
+            plan = "\n".join(row[0] for row in cursor.fetchall())
+        return " ".join(line for line in plan.splitlines() if "Index Cond" in line), plan
+
+    condition, plan = index_condition(source__in={"web"})
+    assert "evt_claim_key_uniq" in plan and "source" in condition and "event_id" in condition, plan
+    # Inversion: without the source the index is entered on the stream alone
+    # and walked in full — the shape that was 10 ms at 300k rows.
+    assert "source" not in index_condition()[0]

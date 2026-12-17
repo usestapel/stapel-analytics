@@ -33,4 +33,5 @@ class Command(BaseCommand):
             self.stdout.write(f"{rows.count()} clear-format claim(s) would be removed")
             return
         removed, _ = rows.delete()
+        store.reset_legacy_probe()
         self.stdout.write(f"{removed} clear-format claim(s) removed")

@@ -741,12 +741,14 @@ def check_claim_migration(app_configs, **kwargs):
     )]
 
 
-@checks.register(checks.Tags.compatibility)
+@checks.register(checks.Tags.compatibility, deploy=True)
 def check_clear_claims(app_configs, **kwargs):
     """W019 — claim rows written by 0.10.0 still hold anon/session ids in clear.
 
     TRANSITION(0.11.0): removed with ``store.legacy_claimed``. Quiet once
-    the rows have aged out or ``analytics_purge_clear_claims`` has run.
+    the rows have aged out or ``analytics_purge_clear_claims`` has run. A
+    deploy check (``check --deploy``): it scans the stream's claims, which
+    must not run at every ``manage.py`` command.
     """
     from . import store
 
