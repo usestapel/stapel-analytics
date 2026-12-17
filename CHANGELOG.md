@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.10.0] — unreleased
+## [0.10.0] — 2026-12-17
 
 Minor: the ingest receipt gains fields and re-sent events are no longer
 stored; both change what a client and the dashboard observe, which is a
@@ -84,12 +84,20 @@ table.
 
 ### Upgrade notes
 
-- **Order:** apply stapel-core's migrations (`stapel_eventstore.0002`)
-  with or before this release, and schedule core's `sweep_eventstore` (it
-  prunes the claims; unscheduled, the claim table grows without bound).
-  Deployed before the migration, ingest keeps working without
-  de-duplication and `analytics.W018` says so.
-
+- **Order:** upgrade stapel-core to 0.107 (the new floor) and apply its
+  migrations (`stapel_eventstore.0002`) with or before this release, and
+  schedule core's `sweep_eventstore` (it prunes the claims; unscheduled,
+  the claim table grows without bound). Deployed before the migration,
+  ingest falls back to a plain append without de-duplication and logs an
+  error once per process; `analytics.W018` says so at boot.
+- **The receipt changes:** it gains `duplicate` (count) and `duplicates`
+  (`[{index, name}]`), and `accepted` counts only the events stored now — a
+  re-sent event is no longer in it. The status stays 202.
+- **De-duplication is on by default** (`DEDUPE_EVENT_IDS`). The key is
+  scoped per emitter: the anon id, else the session id; an event with
+  neither is never de-duplicated, and neither is an event without an id.
+- **An id longer than `MAX_ID_LENGTH` is rejected as `id_too_long`**, not
+  truncated; a client that sent longer ids sees them in `rejected`.
 - Rows stored twice before the upgrade stay until retention removes them
   (no backfill); the dashboard's read-time pass still skips them.
 
