@@ -12,7 +12,7 @@ twice or not at all.
 """
 from django.contrib import admin
 
-from .models import ConversionUpload, Funnel, UserAttribution
+from .models import AnalyticsDashboard, ConversionUpload, Funnel, UserAttribution
 
 
 @admin.register(Funnel)
@@ -74,4 +74,78 @@ class UserAttributionAdmin(admin.ModelAdmin):
         return False
 
 
-__all__ = ["ConversionUploadAdmin", "FunnelAdmin", "UserAttributionAdmin"]
+DASHBOARD_PERMISSION = "analytics.view_analyticsdashboard"
+
+
+def can_view_dashboard(user) -> bool:
+    """Active staff holding ``analytics.view_analyticsdashboard``.
+
+    Superusers hold every permission. ``is_staff`` is required even with the
+    permission: a tenant-level account that somebody granted it by mistake
+    still never sees cross-tenant aggregates.
+    """
+    return bool(
+        user is not None
+        and getattr(user, "is_active", False)
+        and getattr(user, "is_staff", False)
+        and user.has_perm(DASHBOARD_PERMISSION)
+    )
+
+
+class AnalyticsDashboardAdmin(admin.ModelAdmin):
+    """The dashboard page: the proxy's changelist renders it.
+
+    Only the changelist URL is mounted: there is nothing to add, change,
+    delete or show the history of.
+    """
+
+    def has_module_permission(self, request):
+        return can_view_dashboard(request.user)
+
+    def has_view_permission(self, request, obj=None):
+        return can_view_dashboard(request.user)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_urls(self):
+        from django.urls import path
+
+        info = self.opts.app_label, self.opts.model_name
+        return [
+            path(
+                "",
+                self.admin_site.admin_view(self.changelist_view),
+                name="%s_%s_changelist" % info,
+            ),
+        ]
+
+    def changelist_view(self, request, extra_context=None):
+        from .dashboard_views import dashboard_view
+
+        return dashboard_view(self, request, extra_context)
+
+
+def _register_dashboard():
+    from .conf import analytics_settings
+
+    if analytics_settings.DASHBOARD_ENABLED:
+        admin.site.register(AnalyticsDashboard, AnalyticsDashboardAdmin)
+
+
+_register_dashboard()
+
+
+__all__ = [
+    "AnalyticsDashboardAdmin",
+    "ConversionUploadAdmin",
+    "FunnelAdmin",
+    "UserAttributionAdmin",
+    "can_view_dashboard",
+]

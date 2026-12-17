@@ -1,0 +1,70 @@
+/* stapel-analytics admin dashboard. Same-origin stylesheet, no external
+   asset. Series colours: blue / orange / aqua (validated categorical slots
+   1-3, light and dark steps). Text always uses the admin's text colours. */
+:root, html[data-theme="light"] {
+  --sa-s1: #257de0;
+  --sa-s2: #f47230;
+  --sa-s3: #00b894;
+  --sa-bar: #257de0;
+  --sa-warn: #b25e00;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sa-s1: #338ced;
+    --sa-s2: #e76624;
+    --sa-s3: #00a888;
+    --sa-bar: #338ced;
+    --sa-warn: #f2a600;
+  }
+}
+html[data-theme="dark"] {
+  --sa-s1: #338ced;
+  --sa-s2: #e76624;
+  --sa-s3: #00a888;
+  --sa-bar: #338ced;
+  --sa-warn: #f2a600;
+}
+
+.sa-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 0 0 16px; }
+.sa-toolbar .sa-windows a { display: inline-block; padding: 4px 10px; border: 1px solid var(--hairline-color, #ddd);
+  border-radius: 4px; margin-right: 4px; color: var(--body-fg, #333); text-decoration: none; }
+.sa-toolbar .sa-windows a.sa-active { background: var(--primary, #79aec8); color: var(--primary-fg, #fff);
+  border-color: var(--primary, #79aec8); }
+.sa-meta { color: var(--body-quiet-color, #666); font-size: 12px; }
+.sa-banner { padding: 8px 12px; border-left: 4px solid var(--sa-warn); background: var(--darkened-bg, #f8f8f8);
+  margin: 0 0 16px; color: var(--body-fg, #333); }
+.sa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.sa-card { border: 1px solid var(--hairline-color, #e5e5e5); border-radius: 6px; padding: 12px 14px;
+  background: var(--body-bg, #fff); min-width: 0; }
+.sa-card h2 { font-size: 14px; margin: 0 0 8px; padding: 0; background: none; color: var(--body-loud-color, #000);
+  font-weight: 600; text-transform: none; letter-spacing: 0; }
+.sa-card.sa-wide { grid-column: 1 / -1; }
+.sa-kpis { display: flex; flex-wrap: wrap; gap: 24px; margin-bottom: 16px; }
+.sa-kpi .sa-kpi-value { font-size: 26px; font-weight: 600; color: var(--body-loud-color, #000); line-height: 1.1; }
+.sa-kpi .sa-kpi-label { font-size: 12px; color: var(--body-quiet-color, #666); }
+.sa-card table { width: 100%; border-collapse: collapse; }
+.sa-card th, .sa-card td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--hairline-color, #eee);
+  font-size: 13px; vertical-align: top; }
+.sa-card td.sa-num, .sa-card th.sa-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sa-card code { word-break: break-all; }
+.sa-empty { color: var(--body-quiet-color, #666); font-style: italic; }
+.sa-note { color: var(--body-quiet-color, #666); font-size: 12px; margin: 6px 0 0; }
+svg.sa-chart { width: 100%; height: auto; display: block; }
+svg.sa-chart .sa-grid-line { stroke: var(--hairline-color, #e5e5e5); stroke-width: 1; }
+svg.sa-chart text { fill: var(--body-quiet-color, #666); font-size: 11px; }
+svg.sa-chart .sa-bar { fill: var(--sa-bar); }
+svg.sa-chart .sa-users, .sa-swatch.sa-users { fill: var(--sa-s1); background: var(--sa-s1); }
+svg.sa-chart .sa-devices, .sa-swatch.sa-devices { fill: var(--sa-s2); background: var(--sa-s2); }
+svg.sa-chart .sa-sessions, .sa-swatch.sa-sessions { fill: var(--sa-s3); background: var(--sa-s3); }
+.sa-legend { display: flex; gap: 16px; font-size: 12px; color: var(--body-fg, #333); margin: 0 0 6px; }
+.sa-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.sa-funnel-row { display: grid; grid-template-columns: minmax(140px, 28%) 1fr 260px; gap: 10px;
+  align-items: center; margin: 4px 0; font-size: 13px; }
+.sa-funnel-row svg { width: 100%; height: 18px; display: block; }
+.sa-funnel-row rect.sa-track { fill: var(--darkened-bg, #f2f2f2); }
+.sa-funnel-row rect.sa-fill { fill: var(--sa-bar); }
+.sa-funnel-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 10px; }
+.sa-funnel-form label { display: block; font-size: 11px; color: var(--body-quiet-color, #666); }
+.sa-funnel-form select { max-width: 220px; }
+.sa-error { color: var(--error-fg, #ba2121); }
+.sa-subgrid { margin: 12px 0 0; }

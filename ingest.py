@@ -46,7 +46,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from .privacy import PiiRefused, guard_props
+from .privacy import PiiRefused, guard_label, guard_props
 from .registry import is_registered, registry_mode
 
 logger = logging.getLogger(__name__)
@@ -206,19 +206,33 @@ def _parse_ts(raw, now: datetime, skew: int, max_age: int):
     return parsed, None
 
 
-def _parse_context(raw, limit: int) -> dict:
-    """The stored ``context`` of a batch: known keys with non-empty values."""
+def _parse_context(raw, limit: int) -> tuple[dict, list[str]]:
+    """``(context, redacted_paths)`` of a batch: known keys with non-empty
+    values.
+
+    Every value goes through the PII guard (a phone number in
+    ``app_version`` would be shown to staff on the dashboard's clients
+    table). A PII-shaped value is replaced by ``[redacted]`` and the events
+    are kept: a context value is never a reason to refuse a batch, so an
+    upgrade cannot start dropping a client's traffic over one field. The
+    caller counts each redaction under the reason ``pii_context``.
+    """
     if raw is None:
-        return {}
+        return {}, []
     if not isinstance(raw, dict):
         raise IngestRefused("batch_context_not_object")
     context = {}
+    redacted = []
     for key in CONTEXT_KEYS:
         value = raw.get(key)
         if value in (None, "") or isinstance(value, (dict, list, bool)):
             continue
-        context[key] = _clean_id(value, limit)
-    return context
+        value = _clean_id(value, limit)
+        cleaned = guard_label(value, path=f"context.{key}", field=key, redactable=True)
+        if cleaned != value:
+            redacted.append(f"context.{key}")
+        context[key] = cleaned
+    return context, redacted
 
 
 def resolve_source(write_key, fallback: str | None = None) -> tuple[str, bool]:
@@ -269,7 +283,13 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
     batch_source = default_source or str(analytics_settings.DEFAULT_SOURCE or "web")
     batch_anon = _clean_id(_pick(body, "anon_id", "anonId"), max_id)
     batch_session = _clean_id(_pick(body, "session_id", "sessionId"), max_id)
-    batch_context = _parse_context(body.get("context"), max_id)
+    batch_context, redacted = _parse_context(body.get("context"), max_id)
+    if redacted:
+        from .store import record_refusal
+
+        # Not a refusal: the events are kept with the value redacted. The
+        # counter is how an operator sees that a client sends PII there.
+        record_refusal(batch_source, "pii_context", len(redacted))
 
     events: list[NormalizedEvent] = []
     rejections: list[Rejection] = []
@@ -295,6 +315,18 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
         name = str(name)
         if len(name) > max_name:
             rejections.append(Rejection(index, name[:max_name], "name_too_long"))
+            continue
+        # Names, page paths and sources are shown to staff verbatim (the
+        # dashboard's top-events, top-pages, unregistered and clients
+        # tables): the PII guard judges them like a prop value. The
+        # rejection does not echo a refused name back.
+        raw_source = _pick(raw, "source")
+        try:
+            guard_label(name, path="name", field="page" if kind == "page" else "name")
+            if raw_source not in (None, ""):
+                guard_label(str(raw_source), path="source", field="source")
+        except PiiRefused as exc:
+            rejections.append(Rejection(index, "", "pii", exc.path))
             continue
 
         props = raw.get("props")
@@ -351,7 +383,7 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
                     _clean_id(_pick(raw, "session_id", "sessionId"), max_id)
                     or batch_session
                 ),
-                source=str(_pick(raw, "source") or batch_source)[:max_name],
+                source=str(raw_source or batch_source)[:max_name],
                 event_id=_clean_id(_pick(raw, "event_id", "id"), max_id),
                 unregistered=unregistered,
                 context=dict(batch_context),

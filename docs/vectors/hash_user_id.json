@@ -1,0 +1,50 @@
+{
+  "description": "Golden vectors for stapel_analytics.privacy.hash_user_id: hex(sha256(utf8(str(salt) + str(user_id)))). Every client (web, native) that sends userHash must produce these values; the backend test suite asserts them.",
+  "algorithm": "sha256",
+  "encoding": "utf-8",
+  "format": "lowercase hex",
+  "vectors": [
+    {
+      "user_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "salt": "",
+      "user_hash": "16362f566387b3cf5a6e92fb0a986c76ca20eb3a0c12cbdfbd0b29501e0c18df",
+      "note": "canonical lowercase hyphenated UUID, unsalted (the default)"
+    },
+    {
+      "user_id": "3F2504E0-4F89-41D3-9A0C-0305E82C3301",
+      "salt": "",
+      "user_hash": "d5427d3cc5e5beffeb9d70747483e8d1cc4e942b75d12dd207acfd4599b028cf",
+      "note": "the same UUID uppercased: a DIFFERENT hash; clients must hash the canonical lowercase form"
+    },
+    {
+      "user_id": "42",
+      "salt": "",
+      "user_hash": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+      "note": "an integer primary key, as its decimal string"
+    },
+    {
+      "user_id": "",
+      "salt": "",
+      "user_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "note": "empty id (never sent; pins the empty-input digest)"
+    },
+    {
+      "user_id": "user-éß",
+      "salt": "",
+      "user_hash": "fcf9f141a289c39660d79caf3d80a9071ea5ab1001851584c551dbb7a38b0297",
+      "note": "non-ASCII id: UTF-8 bytes are hashed"
+    },
+    {
+      "user_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "salt": "pepper-2026",
+      "user_hash": "0d75b210b1d670deafb2d3a7898166ce791e39672c3a45fe18cd5595bab487f6",
+      "note": "salted: sha256(salt + user_id), plain concatenation, no separator"
+    },
+    {
+      "user_id": "42",
+      "salt": "pepper-2026",
+      "user_hash": "9cf4bda3e0c1fac7fd94f62837de12a0406651846c9d65223b7c5164be3aee2c",
+      "note": "salted integer id"
+    }
+  ]
+}

@@ -48,7 +48,8 @@ def check_event_store_installed(app_configs, **kwargs):
 
 @checks.register(checks.Tags.compatibility)
 def check_events_file(app_configs, **kwargs):
-    """E002 — ``EVENTS_FILE`` names a file that cannot be read or parsed.
+    """E002 — a catalog file (``EVENTS_FILE`` / ``EVENTS_FILES``) cannot be
+    read or parsed. One finding per broken file.
 
     The registry the deployment believes it has and does not is the whole
     failure mode the declare-don't-scatter rule exists to prevent, and it is
@@ -56,22 +57,27 @@ def check_events_file(app_configs, **kwargs):
     """
     from django.core.exceptions import ImproperlyConfigured
 
-    from .conf import analytics_settings
-    from .registry import _events_from_file
+    from .registry import _read_events_file, catalog_files
 
-    if not analytics_settings.EVENTS_FILE:
-        return []
     try:
-        _events_from_file()
+        files = catalog_files()
     except ImproperlyConfigured as exc:
-        return [checks.Error(
-            str(exc),
-            hint="Point STAPEL_ANALYTICS['EVENTS_FILE'] at the analytics/"
-                 "events.json your frontend's `gen:events` produces, or drop "
-                 "the key and declare events in STAPEL_ANALYTICS['EVENTS'].",
-            id="analytics.E002",
-        )]
-    return []
+        files, errors = [], [str(exc)]
+    else:
+        errors = []
+    for setting, path in files:
+        try:
+            _read_events_file(path, setting)
+        except ImproperlyConfigured as exc:
+            errors.append(str(exc))
+    return [checks.Error(
+        message,
+        hint="Point STAPEL_ANALYTICS['EVENTS_FILE'] (one path) or "
+             "['EVENTS_FILES'] (a list) at the events.json your clients' "
+             "`gen:events` produce, or declare events in "
+             "STAPEL_ANALYTICS['EVENTS'].",
+        id="analytics.E002",
+    ) for message in errors]
 
 
 @checks.register(checks.Tags.compatibility)
@@ -89,8 +95,10 @@ def check_registry_declared(app_configs, **kwargs):
     return [checks.Warning(
         "the analytics event registry declares nothing beyond the built-ins — "
         "every track() will be stored as 'unregistered'.",
-        hint="Point STAPEL_ANALYTICS['EVENTS_FILE'] at the project's "
-             "analytics/events.json, or fill STAPEL_ANALYTICS['EVENTS'].",
+        hint="Point STAPEL_ANALYTICS['EVENTS_FILE'] / ['EVENTS_FILES'] at the "
+             "project's analytics/events.json catalogs, or fill "
+             "STAPEL_ANALYTICS['EVENTS']. Until then the admin dashboard's "
+             "funnel builder has no steps to offer.",
         id="analytics.W001",
     )]
 
@@ -556,6 +564,79 @@ def _pending_conversion_uploads() -> int:
         return 0
 
 
+
+
+def _set_by_host(key: str) -> bool:
+    """Did the host set *key*, rather than inherit its default?"""
+    import os
+
+    from django.conf import settings
+
+    overrides = getattr(settings, "STAPEL_ANALYTICS", None) or {}
+    return key in overrides or hasattr(settings, key) or key in os.environ
+
+
+@checks.register(checks.Tags.compatibility)
+def check_dashboard_catalog(app_configs, **kwargs):
+    """W015 — the host turned the admin dashboard on and declared no event.
+
+    The dashboard's funnel builder offers declared events only, and its
+    health tile counts every track() as unregistered: the page renders and
+    every number on it is about the missing catalog.
+
+    Fires only when the host set ``DASHBOARD_ENABLED`` itself (the settings
+    dict, a flat setting or the environment). With the default, W001
+    already reports the missing catalog and its hint names the dashboard;
+    a second warning for a page nobody opted into would be noise.
+    """
+    from .conf import analytics_settings
+    from .registry import declared_events
+
+    if (not analytics_settings.DASHBOARD_ENABLED or not _set_by_host("DASHBOARD_ENABLED")
+            or declared_events()):
+        return []
+    return [checks.Warning(
+        "the analytics admin dashboard is enabled but no events catalog is "
+        "registered — its funnel builder has no steps to offer and every "
+        "tracked event is shown as unregistered.",
+        hint="Set STAPEL_ANALYTICS['EVENTS_FILES'] to your clients' generated "
+             "events.json files (or EVENTS_FILE / EVENTS), or turn the "
+             "dashboard off with DASHBOARD_ENABLED = False.",
+        id="analytics.W015",
+    )]
+
+
+@checks.register(checks.Tags.security, deploy=True)
+def check_write_key_in_production(app_configs, **kwargs):
+    """W016 — ``manage.py check --deploy``: anonymous ingest is accepted.
+
+    With ``REQUIRE_WRITE_KEY`` off, anybody who can reach the endpoint
+    writes rows under ``DEFAULT_SOURCE`` and the dashboard cannot tell them
+    from the deployment's own clients. A deployment that declares the
+    ``prototype`` stage (stapel-core posture) is exempt.
+    """
+    from .conf import analytics_settings
+
+    if analytics_settings.REQUIRE_WRITE_KEY:
+        return []
+    try:
+        from stapel_core.django.presets import stage
+    except ImportError:  # pragma: no cover - older core without postures
+        current = None
+    else:
+        current = stage()
+    if current == "prototype":
+        return []
+    return [checks.Warning(
+        "STAPEL_ANALYTICS['REQUIRE_WRITE_KEY'] is off in a deployment checked "
+        "for production: any client can post events, attributed to "
+        "DEFAULT_SOURCE.",
+        hint="Give each client a write key (WRITE_KEYS = {'<key>': '<source>'}) "
+             "and set REQUIRE_WRITE_KEY = True.",
+        id="analytics.W016",
+    )]
+
+
 __all__ = [
     "check_adapters",
     "check_attribution_middleware",
@@ -564,6 +645,7 @@ __all__ = [
     "check_conversion_feed_name",
     "check_conversion_feed_names_distinct",
     "check_conversion_upload_credentials",
+    "check_dashboard_catalog",
     "check_event_store_installed",
     "check_events_file",
     "check_funnel_steps",
@@ -573,5 +655,6 @@ __all__ = [
     "check_registry_mode",
     "check_retention",
     "check_user_hash_salt",
+    "check_write_key_in_production",
     "check_write_keys",
 ]

@@ -33,3 +33,10 @@ class AnalyticsConfig(AppConfig):
         from .gdpr import erase_subject
 
         register_gdpr_owner("analytics", SUBJECT_TYPES, erase_subject)
+
+        # The admin dashboard deliberately registers NO stapel-core nav link:
+        # a nav link's audience is "staff", and a staff account without
+        # analytics.view_analyticsdashboard would be shown a button to a
+        # 403. Its entry is the admin index line, which Django shows only to
+        # holders of the permission. A host whose staff all hold it adds the
+        # link itself (STAPEL_ADMIN["NAV_LINKS"], MODULE.md).

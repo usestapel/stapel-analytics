@@ -1,7 +1,7 @@
 """The event registry — the vocabulary this deployment admits.
 
 Semantics are the fleet's merge-registry (stapel-webhooks ``DELIVERY_TYPES``,
-stapel-notifications ``TYPES``): built-ins <- ``EVENTS_FILE`` <-
+stapel-notifications ``TYPES``): built-ins <- ``EVENTS_FILE`` / ``EVENTS_FILES`` <-
 ``STAPEL_ANALYTICS["EVENTS"]`` <- runtime :func:`register_event`, last layer
 wins, a definition of ``None`` REMOVES an entry — including a built-in one.
 
@@ -140,8 +140,8 @@ def normalize_definitions(raw) -> dict[str, Optional[dict]]:
     )
 
 
-def _events_from_file() -> dict[str, Optional[dict]]:
-    """Parse ``EVENTS_FILE`` once. A broken file is loud, not silent.
+def _read_events_file(path: str, setting: str) -> dict[str, Optional[dict]]:
+    """Parse one catalog file once (cached by path). A broken file is loud.
 
     A registry the deployment believes it has and does not is exactly the
     failure the whole declare-don't-scatter rule exists to prevent, so a
@@ -150,12 +150,6 @@ def _events_from_file() -> dict[str, Optional[dict]]:
     """
     from django.core.exceptions import ImproperlyConfigured
 
-    from .conf import analytics_settings
-
-    path = analytics_settings.EVENTS_FILE
-    if not path:
-        return {}
-    path = str(path)
     cached = _file_cache.get(path)
     if cached is not None:
         return cached
@@ -164,11 +158,11 @@ def _events_from_file() -> dict[str, Optional[dict]]:
             raw = json.load(handle)
     except OSError as exc:
         raise ImproperlyConfigured(
-            f"STAPEL_ANALYTICS['EVENTS_FILE'] = {path!r} cannot be read: {exc}"
+            f"STAPEL_ANALYTICS[{setting!r}] = {path!r} cannot be read: {exc}"
         ) from exc
     except ValueError as exc:
         raise ImproperlyConfigured(
-            f"STAPEL_ANALYTICS['EVENTS_FILE'] = {path!r} is not valid JSON: {exc}"
+            f"STAPEL_ANALYTICS[{setting!r}] = {path!r} is not valid JSON: {exc}"
         ) from exc
     # `gen:events` writes {"events": [...]}; a bare list is also accepted.
     if isinstance(raw, dict) and "events" in raw:
@@ -176,6 +170,34 @@ def _events_from_file() -> dict[str, Optional[dict]]:
     parsed = normalize_definitions(raw)
     _file_cache[path] = parsed
     return parsed
+
+
+def catalog_files() -> list[tuple[str, str]]:
+    """``[(setting, path)]``: ``EVENTS_FILE`` first, then ``EVENTS_FILES``."""
+    from django.core.exceptions import ImproperlyConfigured
+
+    from .conf import analytics_settings
+
+    files: list[tuple[str, str]] = []
+    if analytics_settings.EVENTS_FILE:
+        files.append(("EVENTS_FILE", str(analytics_settings.EVENTS_FILE)))
+    many = analytics_settings.EVENTS_FILES or []
+    if isinstance(many, (str, bytes)):
+        raise ImproperlyConfigured(
+            "STAPEL_ANALYTICS['EVENTS_FILES'] must be a list of paths, got a "
+            "string; use EVENTS_FILE for a single path."
+        )
+    for path in many:
+        files.append(("EVENTS_FILES", str(path)))
+    return files
+
+
+def _events_from_file() -> dict[str, Optional[dict]]:
+    """Every catalog file merged in order (``EVENTS_FILE``, ``EVENTS_FILES``)."""
+    merged: dict[str, Optional[dict]] = {}
+    for setting, path in catalog_files():
+        merged.update(_read_events_file(path, setting))
+    return merged
 
 
 def event_registry() -> dict[str, dict]:

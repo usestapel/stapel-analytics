@@ -6,12 +6,41 @@ def pytest_configure(config):
         # can never drift.
         from stapel_analytics._codegen_settings import settings_kwargs
 
-        settings.configure(**settings_kwargs())
+        settings.configure(**_database_override(settings_kwargs()))
         import django
         django.setup()
 
         from stapel_core.comm.schemas import autoload_schemas
         autoload_schemas()
+
+
+def _database_override(kwargs: dict) -> dict:
+    """``STAPEL_TEST_DB=postgres`` runs the suite on PostgreSQL.
+
+    Connection from the libpq variables (``PGHOST``, ``PGPORT``, ``PGUSER``,
+    ``PGPASSWORD``, ``PGDATABASE``). The users app is migrated there instead
+    of synced: a synced ``users.User`` is created before ``auth`` is
+    migrated, and PostgreSQL refuses its foreign key to a missing
+    ``auth_group`` (SQLite does not check).
+    """
+    import os
+
+    if os.environ.get("STAPEL_TEST_DB", "").lower() != "postgres":
+        return kwargs
+    kwargs["DATABASES"] = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.environ.get("PGDATABASE", "stapel_analytics"),
+            "USER": os.environ.get("PGUSER", "postgres"),
+            "PASSWORD": os.environ.get("PGPASSWORD", ""),
+            "HOST": os.environ.get("PGHOST", "localhost"),
+            "PORT": os.environ.get("PGPORT", "5432"),
+        }
+    }
+    modules = dict(kwargs.get("MIGRATION_MODULES") or {})
+    modules.pop("users", None)
+    kwargs["MIGRATION_MODULES"] = modules
+    return kwargs
 
 
 import pytest  # noqa: E402
@@ -41,6 +70,17 @@ def _flush_eventstore():
     from stapel_core import eventstore
 
     eventstore.flush()
+
+
+@pytest.fixture(autouse=True)
+def _reset_refusal_counters():
+    """Refusal counters are process-global and flushed by their own timer;
+    a test starts with none pending and leaves no timer armed behind it."""
+    from stapel_analytics import store
+
+    store.reset_refusals()
+    yield
+    store.reset_refusals()
 
 
 @pytest.fixture

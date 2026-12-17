@@ -1,0 +1,288 @@
+# Russian catalog of stapel-analytics (admin dashboard strings).
+# This file is distributed under the same license as the stapel-analytics package.
+msgid ""
+msgstr ""
+"Project-Id-Version: stapel-analytics\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-17 15:16+0300\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=4; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<12 || n%100>14) ? 1 : n%10==0 || (n%10>=5 && n%10<=9) || "
+"(n%100>=11 && n%100<=14)? 2 : 3);\n"
+
+msgid "Users"
+msgstr "Пользователи"
+
+msgid "Devices"
+msgstr "Устройства"
+
+msgid "Sessions"
+msgstr "Сессии"
+
+msgid "Unknown funnel."
+msgstr "Неизвестная воронка."
+
+#, python-format
+msgid "Not a declared event: %(names)s"
+msgstr "Не объявленное событие: %(names)s"
+
+msgid "Pick at least two steps."
+msgstr "Выберите хотя бы два шага."
+
+msgid "Give the funnel a name."
+msgstr "Дайте воронке название."
+
+msgid "Pick two to five declared events."
+msgstr "Выберите от двух до пяти объявленных событий."
+
+#, python-format
+msgid "The funnel was not saved (%(reason)s)."
+msgstr "Воронка не сохранена (%(reason)s)."
+
+msgid "Funnel saved."
+msgstr "Воронка сохранена."
+
+msgid "Analytics dashboard"
+msgstr "Дашборд аналитики"
+
+msgid "Today"
+msgstr "Сегодня"
+
+msgid "7 days"
+msgstr "7 дней"
+
+msgid "30 days"
+msgstr "30 дней"
+
+msgid "any time"
+msgstr "любого срока"
+
+#, python-format
+msgid "%(n)d day"
+msgid_plural "%(n)d days"
+msgstr[0] "%(n)d дня"
+msgstr[1] "%(n)d дней"
+msgstr[2] "%(n)d дней"
+msgstr[3] "%(n)d дня"
+
+#, python-format
+msgid "%(n)d hour"
+msgid_plural "%(n)d hours"
+msgstr[0] "%(n)d часа"
+msgstr[1] "%(n)d часов"
+msgstr[2] "%(n)d часов"
+msgstr[3] "%(n)d часа"
+
+#, python-format
+msgid "%(n)d minute"
+msgid_plural "%(n)d minutes"
+msgstr[0] "%(n)d минуты"
+msgstr[1] "%(n)d минут"
+msgstr[2] "%(n)d минут"
+msgstr[3] "%(n)d минуты"
+
+msgid "Home"
+msgstr "Начало"
+
+#, python-format
+msgid "%(start)s – %(end)s"
+msgstr "%(start)s – %(end)s"
+
+#, python-format
+msgid "cached at %(at)s"
+msgstr "из кэша, посчитано в %(at)s"
+
+#, python-format
+msgid "computed in %(ms)s ms"
+msgstr "посчитано за %(ms)s мс"
+
+msgid "Refresh"
+msgstr "Обновить"
+
+msgid "Window truncated."
+msgstr "Окно обрезано."
+
+#, python-format
+msgid ""
+"This page reads at most %(cap)s events per render, newest first; events "
+"before %(reached)s are not counted."
+msgstr ""
+"Страница читает не больше %(cap)s событий за отрисовку, начиная с новых; "
+"события раньше %(reached)s не учтены."
+
+msgid "Events"
+msgstr "События"
+
+msgid "Signed-in users"
+msgstr "Вошедшие пользователи"
+
+msgid "Devices (anonymous ids)"
+msgstr "Устройства (анонимные id)"
+
+msgid "Duplicate event ids (not counted)"
+msgstr "Повторные id событий (не учтены)"
+
+msgid "Ingestion health"
+msgstr "Состояние приёма"
+
+msgid "Source"
+msgstr "Источник"
+
+msgid "Last event"
+msgstr "Последнее событие"
+
+msgid "Last hour"
+msgstr "За час"
+
+msgid "In window"
+msgstr "За окно"
+
+#, python-format
+msgid "%(ago)s ago"
+msgstr "%(ago)s назад"
+
+msgid "No events in this window."
+msgstr "В этом окне нет событий."
+
+msgid "Unregistered event names"
+msgstr "Незарегистрированные события"
+
+msgid "None."
+msgstr "Нет."
+
+msgid "Rejected by reason"
+msgstr "Отклонено по причинам"
+
+msgid ""
+"Counted per event (props, PII, timestamps, registry) and per refused request "
+"(write key, shape, size, rate). A 429 from a throttle in front of this "
+"service is not seen here."
+msgstr ""
+"Считается по событию (свойства, персональные данные, время, реестр) и по "
+"отклонённому запросу (write-ключ, формат, размер, частота). 429 от "
+"ограничителя перед этим сервисом здесь не видно."
+
+msgid "Events per day"
+msgstr "События по дням"
+
+msgid "Active per day"
+msgstr "Активность по дням"
+
+msgid "Table"
+msgstr "Таблица"
+
+msgid "Day"
+msgstr "День"
+
+msgid "Top events"
+msgstr "Частые события"
+
+msgid "Event"
+msgstr "Событие"
+
+msgid "Count"
+msgstr "Количество"
+
+msgid "Subjects"
+msgstr "Субъекты"
+
+msgid "Share"
+msgstr "Доля"
+
+msgid "Top pages"
+msgstr "Частые страницы"
+
+msgid "Page"
+msgstr "Страница"
+
+msgid "Views"
+msgstr "Просмотры"
+
+msgid "No page views in this window."
+msgstr "В этом окне нет просмотров страниц."
+
+msgid "Clients"
+msgstr "Клиенты"
+
+msgid "Platform"
+msgstr "Платформа"
+
+msgid "App version"
+msgstr "Версия приложения"
+
+msgid "Funnel"
+msgstr "Воронка"
+
+#, python-format
+msgid "Step %(n)s"
+msgstr "Шаг %(n)s"
+
+msgid "Show"
+msgstr "Показать"
+
+msgid "Saved funnel"
+msgstr "Сохранённая воронка"
+
+msgid "Open"
+msgstr "Открыть"
+
+#, python-format
+msgid "%(p)s%% of previous"
+msgstr "%(p)s%% от предыдущего"
+
+#, python-format
+msgid ""
+"Subjects (signed-in user, else device, else session) who did the steps in "
+"order within %(span)s of their first step, inside the selected window."
+msgstr ""
+"Субъекты (вошедший пользователь, иначе устройство, иначе сессия), прошедшие "
+"шаги по порядку в пределах %(span)s от первого шага, внутри выбранного окна."
+
+msgid "Funnel name"
+msgstr "Название воронки"
+
+msgid "Save funnel"
+msgstr "Сохранить воронку"
+
+msgid "Pick two to five declared events, in order."
+msgstr "Выберите от двух до пяти объявленных событий по порядку."
+
+#, python-format
+msgid ""
+"Read %(scanned)s rows, counted %(counted)s after removing repeated event "
+"ids. Aggregates only: no per-person rows are shown."
+msgstr ""
+"Прочитано строк: %(scanned)s, учтено после удаления повторных id: "
+"%(counted)s. Только агрегаты: построчных данных о людях здесь нет."
+
+msgid "Reason"
+msgstr "Причина"
+
+msgid "Per day"
+msgstr "По дням"
+
+msgid ""
+"Bar chart: events per day, %(start)s to %(end)s. The values are in the per-"
+"day table."
+msgstr ""
+"Столбчатая диаграмма: события по дням, с %(start)s по %(end)s. Значения — в "
+"таблице по дням."
+
+msgid ""
+"Grouped bar chart: signed-in users, devices and sessions per day, %(start)s "
+"to %(end)s. The values are in the per-day table."
+msgstr ""
+"Сгруппированная столбчатая диаграмма: вошедшие пользователи, устройства и "
+"сессии по дням, с %(start)s по %(end)s. Значения — в таблице по дням."
+
+msgid ""
+"Anonymous and signed-in activity is not joined: a person who starts "
+"anonymous and signs in mid-funnel counts as two subjects, so that path reads "
+"as not converting."
+msgstr ""
+"Анонимная активность и активность после входа не склеиваются: человек, "
+"начавший анонимно и вошедший посреди воронки, считается двумя субъектами, и "
+"такой путь выглядит как неконверсия."
