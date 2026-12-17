@@ -62,6 +62,8 @@ from .errors import (
 from .funnels import UnknownFunnel, list_funnels, report, resolve_funnel
 from .ingest import IngestRefused
 from .models import Funnel
+from .store import record_refusal
+from .throttle import IngestRateThrottle
 from .presenters import (
     get_funnel_presenter,
     get_receipt_presenter,
@@ -168,6 +170,22 @@ def _scoped_funnel(request, slug):
     return None, StapelErrorResponse(404, ERR_404_FUNNEL)
 
 
+def _refusal_label(body: dict, error_key: str) -> tuple[str, str]:
+    """``(source, reason)`` for a refused batch, as the counters name it.
+
+    Shape faults collapse to ``batch_shape``; an unrecognized write key is
+    counted under the source ``unkeyed`` (the key itself is never stored).
+    """
+    from .ingest import resolve_source
+
+    if error_key == "write_key":
+        return "unkeyed", "write_key"
+    source, _ = resolve_source(body.get("write_key") or body.get("writeKey"))
+    if error_key in ("batch_too_large", "body_too_large"):
+        return source, error_key
+    return source, "batch_shape"
+
+
 @extend_schema(tags=["Analytics"])
 class IngestView(SerializerSeamMixin, APIView):
     """``POST`` a batch of events — the collector endpoint of the facade.
@@ -179,8 +197,18 @@ class IngestView(SerializerSeamMixin, APIView):
     """
 
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [IngestRateThrottle]
     request_serializer_class = IngestSerializer
     response_serializer_class = IngestReceiptSerializer
+
+    def throttled(self, request, wait):
+        """Count the 429 (reason ``rate``) before DRF answers it.
+
+        The throttle runs before the body is parsed, so the source is not
+        known here and the counter says ``unknown``.
+        """
+        record_refusal("unknown", "rate")
+        return super().throttled(request, wait)
 
     def get_authenticators(self):
         """Resolve ``INGEST_AUTHENTICATION`` — empty by default.
@@ -205,15 +233,18 @@ class IngestView(SerializerSeamMixin, APIView):
         max_body = int(analytics_settings.MAX_BODY_BYTES or 0)
         length = request.META.get("CONTENT_LENGTH")
         if max_body and length and str(length).isdigit() and int(length) > max_body:
+            record_refusal("unknown", "body_too_large")
             return StapelErrorResponse(
                 413, ERR_413_BODY_TOO_LARGE, {"max": max_body}
             )
         body = request.data
         if not isinstance(body, dict):
+            record_refusal("unknown", "batch_shape")
             return StapelErrorResponse(400, ERR_400_BATCH_SHAPE)
         try:
             result = services.record_batch(body)
         except IngestRefused as exc:
+            record_refusal(*_refusal_label(body, exc.error_key))
             key = BATCH_KEYS.get(exc.error_key, ERR_400_BATCH_SHAPE)
             return StapelErrorResponse(exc.status, key, exc.params)
         response_cls = self.get_response_serializer_class()

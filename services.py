@@ -79,9 +79,16 @@ def record_batch(body: dict) -> dict:
     facade retries a batch until it gives up and DROPS all of it, so
     condemning twenty good events for one bad one loses nineteen.
     """
+    from .store import record_refusal
+
     source = check_write_key(body)
     normalized, rejections = normalize_batch(body, default_source=source)
     accepted = _persist(normalized)
+    reasons: dict[str, int] = {}
+    for rejection in rejections:
+        reasons[rejection.reason] = reasons.get(rejection.reason, 0) + 1
+    for reason, count in sorted(reasons.items()):
+        record_refusal(source, reason, count)
     return {
         "accepted": accepted,
         "rejected": [rejection.as_dict() for rejection in rejections],
@@ -281,14 +288,20 @@ def purge_events(*, older_than=None) -> int:
     from django.utils import timezone
 
     from .conf import analytics_settings
-    from .store import purge
+    from .store import purge, stats_stream_name
 
     if older_than is None:
         days = analytics_settings.RETENTION_DAYS
         if not days:
             return 0
         older_than = timezone.now() - timedelta(days=int(days))
-    return purge(older_than=older_than)
+    removed = purge(older_than=older_than)
+    # The refusal counters share the horizon. They are not personal data,
+    # but a table nobody purges is a table that grows forever.
+    stats = stats_stream_name()
+    if stats:
+        purge(older_than=older_than, stream=stats)
+    return removed
 
 
 __all__ = [

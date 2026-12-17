@@ -45,6 +45,7 @@ index/constraint names <= 30 chars.
 import uuid
 
 from django.db import models
+from django.utils.translation import gettext_lazy as _
 from stapel_core.access import access
 
 
@@ -108,6 +109,25 @@ class Funnel(models.Model):
         return self.title or self.slug
 
 
+@access.standard  # the dashboard renders aggregates only, never a subject
+class AnalyticsDashboard(Funnel):
+    """The admin dashboard's entry and its permission — no table of its own.
+
+    A proxy exists for two things Django gives a model and nothing else: a
+    line in the admin index and a dedicated permission,
+    ``analytics.view_analyticsdashboard``. That permission is for platform
+    staff; a tenant-level role (a workspace admin, a moderator) must never
+    be granted it, because the dashboard aggregates every tenant's events.
+    Proxying ``Funnel`` keeps it a proxy (no migration beyond the
+    permission) and is otherwise meaningless: the admin view never lists
+    funnel rows through it.
+    """
+
+    class Meta:
+        proxy = True
+        default_permissions = ("view",)
+        verbose_name = _("Analytics dashboard")
+        verbose_name_plural = _("Analytics dashboard")
 
 
 @access.sensitive  # a click id is an advertising identifier of one person
@@ -366,6 +386,7 @@ class ConversionFeedFetch(models.Model):
 
 
 __all__ = [
+    "AnalyticsDashboard",
     "ConversionFeedFetch",
     "ConversionUpload",
     "Funnel",

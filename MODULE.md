@@ -82,8 +82,13 @@ refuses to let that boot quietly.
 Merge-registry, same semantics as everywhere in the fleet:
 
 ```
-built-ins  <-  EVENTS_FILE (analytics/events.json)  <-  EVENTS  <-  register_event()
+built-ins  <-  EVENTS_FILE  <-  EVENTS_FILES[0..n]  <-  EVENTS  <-  register_event()
 ```
+
+`EVENTS_FILE` is one path; `EVENTS_FILES` is a list, one generated catalog per
+client (a web app's `analytics/events.json`, a native app's), merged in order
+after `EVENTS_FILE`. Both unwrap the `{"events": [...]}` envelope, and
+`analytics.E002` names every file that cannot be read or parsed.
 
 Last layer wins; a definition of `None` REMOVES an entry, including a
 built-in one. Names may be **patterns**: a trailing `*` matches a prefix, and
@@ -872,6 +877,7 @@ value.
 |---|---|---|
 | `EVENTS` | `{}` | merge-registry of event definitions; `None` removes |
 | `EVENTS_FILE` | `None` | path to the project's `analytics/events.json` |
+| `EVENTS_FILES` | `[]` | list of catalog paths (one per client), merged in order after `EVENTS_FILE` |
 | `REGISTRY_MODE` | `"warn"` | `warn` (store+mark) / `reject` / `off` |
 | `MAX_BATCH_SIZE` | `500` | events per batch; larger is refused whole |
 | `MAX_BODY_BYTES` | `1048576` | request body cap (413) |
@@ -883,6 +889,9 @@ value.
 | `INGEST_AUTHENTICATION` | `[]` | authenticator dotted paths for the ingest view only |
 | `MAX_CLOCK_SKEW_SECONDS` | `300` | a clock further ahead is corrected to server time |
 | `MAX_EVENT_AGE_SECONDS` | `604800` | older events are refused as a stale replay; `0` disables |
+| `INGEST_THROTTLE_RATE` | `None` | per-client-IP DRF rate for the ingest view (`"120/min"`); `None` = off |
+| `INGEST_STATS_STREAM` | `"analytics.ingest"` | stream of the refusal counters (§11); `None` = not recorded |
+| `FLUSH_TIMER_SECONDS` | `5.0` | upper bound on buffer residence of accepted events in one process; `0` = no timer |
 | `PII_MODE` | `"reject"` | **decision**: `reject` / `strip` / `warn` / `off` |
 | `USER_HASH_SALT` | `""` | **decision**: a salt breaks the frontend funnel join |
 | `MAX_ID_LENGTH` | `128` | anon/session id truncation |
@@ -892,6 +901,11 @@ value.
 | `CONVERSION_UPLOAD_SCHEDULE` | `{"minute": "*/15"}` | beat cadence for the conversion-outbox drain (§8) |
 | `QUERY_PAGE_SIZE` | `1000` | rows per store page on a report/erasure pass |
 | `MAX_REPORT_EVENTS` | `200000` | scan ceiling; a report past it is `truncated` |
+| `DASHBOARD_ENABLED` | `True` | register the admin dashboard (§11) |
+| `DASHBOARD_MAX_EVENTS` | `200000` | rows one dashboard render reads, newest first; past it the page says "window truncated" |
+| `DASHBOARD_PAGE_SIZE` | `5000` | rows per store page during the dashboard pass |
+| `DASHBOARD_CACHE_SECONDS` | `300` | cache lifetime of a computed dashboard (per window + funnel) |
+| `DASHBOARD_TOP_N` | `20` | rows in the top-events / top-pages / clients tables |
 | `FUNNELS` | `{}` | funnels declared by the project spec (read-only over the API) |
 | `DEFAULT_FUNNEL_WINDOW_SECONDS` | `604800` | window when a funnel names none |
 | `MAX_FUNNEL_STEPS` | `12` | steps per funnel |
@@ -931,7 +945,7 @@ CODE, so they are never readable from an environment variable.
 | Id | Level | Fires when |
 |---|---|---|
 | `analytics.E001` | Error | the default event store is used and `stapel_core.django.eventstore` is not installed |
-| `analytics.E002` | Error | `EVENTS_FILE` cannot be read or parsed |
+| `analytics.E002` | Error | a catalog file (`EVENTS_FILE` or an entry of `EVENTS_FILES`) cannot be read or parsed; one finding per file |
 | `analytics.E003` | Error | the feed is on and `CONVERSION_FEED_CONVERSION_NAMES` maps two actions to one display name (the feed serves nothing) |
 | `analytics.W001` | Warning | nothing beyond the built-ins is declared |
 | `analytics.W002` | Warning | `PII_MODE = "off"` |
@@ -947,6 +961,8 @@ CODE, so they are never readable from an environment variable.
 | `analytics.W012` | Warning | the conversion feed is on, no name map is set, and its conversion name is empty or still the placeholder |
 | `analytics.W014` | Warning | database check: the feed is on and outbox rows carry a conversion action missing from `CONVERSION_FEED_CONVERSION_NAMES` (held back) |
 | `analytics.W013` | Warning | `ATTRIBUTION_COOKIE['NAME']` is set and `AttributionCookieMiddleware` is not in `MIDDLEWARE` |
+| `analytics.W015` | Warning | `DASHBOARD_ENABLED` and no event is declared (no catalog registered): the funnel builder is empty and every track counts as unregistered |
+| `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when the stapel-core posture declares the `prototype` stage |
 
 ---
 
@@ -977,9 +993,10 @@ registers `emits/` and `functions/`): `gdpr.erasure.requested`,
 3. `post_json` in `transport.py` duplicates the POST shape stapel-webhooks
    also carries around core's GET-only `fetch_bytes`. Both are waiting on a
    `post_bytes` in `stapel_core.net`.
-4. The funnel DASHBOARD of analytics-standard §3 (the house dashboard
-   pattern, as in stapel-translate) is not built: this ships the data behind it
-   (`/funnels/<slug>/report`, `/reports/events`) and Studio renders it.
+4. ~~The funnel DASHBOARD of analytics-standard §3 is not built~~ — **done
+   in 0.9.0** as a Django admin page (§11). Residual: no period-over-period
+   comparison on the page (the `/funnels/<slug>/report?compare=1` API has
+   it), and no daily pre-aggregate (§11 says when to add one).
 5. Erasure purges by a JSON payload key, which is correct on every backend
    and slow on a large Postgres stream. The scale-out answer is the event
    store's own (`STAPEL_EVENTSTORE["ROUTES"]` to a column-store backend),
@@ -1019,3 +1036,158 @@ registers `emits/` and `functions/`): `gdpr.erasure.requested`,
    The clean answer is for the signup door to write THROUGH
    `attribution.record(user, decoded, source="signup")` so there is one row
    and one rule; that is a fleet change, not a change here.
+
+---
+
+## 11. The admin dashboard
+
+A small server-rendered page in the Django admin over first-party analytics:
+`/admin/analytics/analyticsdashboard/` (wherever the host mounts the admin).
+No JavaScript, no external asset, no chart library: charts are inline SVG
+built from presenter-computed geometry, styles are one same-origin
+stylesheet (`static/stapel_analytics/dashboard.css`), tooltips are SVG
+`<title>`. It follows the stock admin theme, light and dark. Strings go
+through Django i18n; a `ru` catalog ships in `locale/`.
+
+### Enabling it
+
+```python
+INSTALLED_APPS = [..., "django.contrib.admin", "stapel_core.django.eventstore",
+                  "stapel_analytics"]
+STAPEL_ANALYTICS = {
+    "EVENTS_FILES": [BASE_DIR / "analytics/catalogs/web.events.json",
+                     BASE_DIR / "analytics/catalogs/app.events.json"],
+    # DASHBOARD_ENABLED is True by default
+}
+```
+
+`manage.py migrate` applies `analytics.0007` — a proxy model
+(`AnalyticsDashboard`), no table — which creates the permission. Then grant
+it to the people who may see it:
+
+```python
+from django.contrib.auth.models import Group, Permission
+group, _ = Group.objects.get_or_create(name="Analytics viewers")
+group.permissions.add(Permission.objects.get(
+    content_type__app_label="analytics", codename="view_analyticsdashboard"))
+user.groups.add(group)     # user.is_staff must be True as well
+```
+
+**Access** = `is_active` + `is_staff` + `analytics.view_analyticsdashboard`
+(superusers hold every permission). Anyone else: the admin's login redirect
+(non-staff) or 403 (staff without the permission). The admin index lists the
+entry only for holders. **Never grant it to a tenant-level role** (a
+workspace admin, a moderator): the page aggregates
+every tenant's events of the deployment. No stapel-core nav link is
+registered, because a nav link's audience is all staff; a host whose staff
+all hold the permission adds one via `STAPEL_ADMIN["NAV_LINKS"]`. Saving a
+funnel from the page additionally needs `analytics.add_funnel`.
+
+### Tiles
+
+Over a window of **today / 7 days / 30 days**, cut at local midnight in the
+project `TIME_ZONE`:
+
+- **Ingestion health**: per source, the last event time (within the window)
+  and events in the last hour; unregistered event names with counts;
+  rejected events and refused requests by reason (from the counters below);
+  duplicate event ids seen.
+- **Events per day**; **active per day**: signed-in users (`user_hash`),
+  devices (`anon_id`), sessions — with a table view.
+- **Top events** (count, distinct subjects, share), **top pages** (the
+  `page` names, i.e. route patterns), **clients** (source x platform x app
+  version from the batch `context`).
+- **Funnel**: pick 2-5 declared events in order (or open a saved / declared
+  funnel); counts and conversion per step within the window, per subject
+  (`SUBJECT_RESOLVER`: user hash, else anon id, else session), with the
+  funnel's conversion window measured from the first step. "Save funnel"
+  writes an ordinary `Funnel` row (name + ordered event names, validated
+  against the registry) — the existing table, so no new model.
+
+Only aggregates are rendered. No `user_hash`, anon id or session id ever
+reaches the template, and there is no per-subject drill-down; raw rows stay
+in the event-store admin at HIGH clearance. Tests assert that the HTML of
+every window contains none of the seeded subject ids.
+
+### Query design and limits
+
+The rows live in stapel-core's event store: one table, stream `analytics`,
+an index on `(stream, ts, id)`, everything else in a JSON payload. The
+dashboard therefore makes **one bounded pass** per render: a newest-first
+walk of the window (`DASHBOARD_PAGE_SIZE` rows per keyset page), capped at
+`DASHBOARD_MAX_EVENTS` rows, every tile computed from that walk in Python.
+A capped walk drops the OLDEST part of the window and the page shows a
+"window truncated" banner naming the cut-off time. Duplicate event ids are
+removed at read time by `(source, event_id)` (no write-path dedupe). A
+second, small walk reads the refusal counters. The result is cached for
+`DASHBOARD_CACHE_SECONDS` per (window, funnel steps); `?refresh=1`
+recomputes.
+
+Measured on PostgreSQL 16 (synthetic rows spread evenly over 30 days, one
+worker, uncached render of `compute()`), see the 0.9.0 CHANGELOG for the
+table. Roughly 10-12 microseconds per row: 200 000 rows is about 2.5 s,
+which is why the cap is 200 000.
+
+**No index is added.** The event-store table belongs to stapel-core, and the
+time-range walk is already served by `(stream, ts, id)`. Day bucketing
+happens in Python (bisecting the timestamp into local midnights), so no
+expression index is needed for it. What core WOULD need for SQL-side
+aggregation: an expression index on `(stream, (payload->>'name'), ts)` for
+per-name counts, and on `(payload->>'user_hash')` for erasure (§10, item 5) —
+both on the partitioned `EventRecord`, both core's decision.
+
+### When to add a daily pre-aggregate (extension point)
+
+Add it when a window regularly hits the cap (the banner shows up on the
+7-day view) or an uncached render takes more than about 3 s. The shape: a
+nightly beat task writing, per closed local day, counts per (source, name,
+kind), per-day distinct users / devices / sessions, and the per-source
+counts the health tile needs, into core's `EventRollup` (`into=
+"analytics_daily"`); the live walk then covers only today. The seam is
+`stapel_analytics.dashboard.compute`: replace the walk for closed days with
+a read of the aggregate. Distinct counts over a multi-day window cannot be
+summed from daily distincts; the aggregate stores per-day values (as the
+page shows them) and the window totals either come from a sketch
+(HyperLogLog) or stay "sum of daily". Funnels keep using the raw walk,
+bounded by `MAX_REPORT_EVENTS`. Not built in 0.9.0.
+
+### Ingest visibility
+
+- **Refusal counters.** Every refused event (`pii`, `props_too_large`,
+  `too_old`, `invalid_ts`, `unregistered` in `reject` mode, ...) and every
+  refused request (`write_key`, `batch_shape`, `batch_too_large`,
+  `body_too_large`, `rate`) is counted as `(source, reason, count)` in the
+  stream `INGEST_STATS_STREAM` (default `analytics.ingest`). Counters are
+  coalesced per process and written one row per (source, reason) per flush.
+  No payload, no IP, no user agent, no subject id. A bad write key is
+  counted under the source `unkeyed` (the key itself is not stored); a
+  throttled or oversized request under `unknown` (the body is not read). The
+  stream is purged by `purge_analytics` with `RETENTION_DAYS`. A 429 from a
+  throttle in front of this service (an edge proxy, a host middleware) is
+  invisible here.
+- **Throttle.** `INGEST_THROTTLE_RATE = "120/min"` adds a per-client-IP DRF
+  throttle (`stapel_analytics.throttle.IngestRateThrottle`) to the ingest
+  view, keyed by `stapel_core.security.proxy.client_ip` (configure
+  `STAPEL_SECURITY["TRUSTED_PROXY_HEADER"]` behind a proxy). Off by default.
+  It uses the default cache; the IP exists only in the cache key for the
+  rate window. A host with its own ingest throttle module can delete it.
+- **Buffer residence.** `STAPEL_EVENTSTORE["BUFFER_SYNC"] = True` writes
+  every accepted batch before the 202 (one bulk INSERT per batch; loss
+  window on a killed worker: none). Without it, the event store buffers
+  writes per process, and this module arms a one-shot timer on each
+  buffered append: the buffer (and the refusal counters) are flushed at most
+  `FLUSH_TIMER_SECONDS` (default 5 s) after the first pending row, by a
+  daemon thread that closes its own database connection. Loss window on a
+  SIGKILL / OOM-killed worker: the rows accepted by that process in the last
+  `FLUSH_TIMER_SECONDS`. A graceful exit flushes (atexit).
+
+### Hash golden vectors
+
+`docs/vectors/hash_user_id.json` (shipped in the wheel) holds golden vectors
+for `hash_user_id`: `hex(sha256(utf8(str(salt) + str(user_id))))`, plain
+concatenation, unsalted and salted, including a case-sensitivity case and a
+non-ASCII id. Client libraries (the web facade, the native collector) copy
+this file into their tests and must produce the same values; the backend
+suite asserts it (`tests/test_ingest_visibility.py`). Hash the canonical
+form of the account id (a UUID lowercase with hyphens), or the erasure join
+breaks silently.

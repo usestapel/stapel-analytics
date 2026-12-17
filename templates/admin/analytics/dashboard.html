@@ -1,0 +1,196 @@
+{% extends "admin/base_site.html" %}
+{% load i18n static tz %}
+
+{% block extrastyle %}{{ block.super }}<link rel="stylesheet" href="{% static 'stapel_analytics/dashboard.css' %}">{% endblock %}
+
+{% block bodyclass %}{{ block.super }} app-analytics model-analyticsdashboard sa-dashboard{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% translate "Home" %}</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+
+<div class="sa-toolbar">
+  <span class="sa-windows">
+    {% for key, label in windows %}<a href="?window={{ key }}{% if funnel_slug %}&amp;funnel={{ funnel_slug|urlencode }}{% endif %}" class="{% if key == window %}sa-active{% endif %}">{{ label }}</a>{% endfor %}
+  </span>
+  <span class="sa-meta">
+    {% blocktranslate with start=data.start|date:"Y-m-d H:i" end=data.end|date:"Y-m-d H:i" %}{{ start }} – {{ end }}{% endblocktranslate %}
+    {% get_current_timezone as current_tz %}({{ current_tz }}) ·
+    {% if from_cache %}{% blocktranslate with at=data.generated_at|date:"H:i:s" %}cached at {{ at }}{% endblocktranslate %}{% else %}{% blocktranslate with ms=data.elapsed_ms %}computed in {{ ms }} ms{% endblocktranslate %}{% endif %}
+    · <a href="?{{ refresh_query }}">{% translate "Refresh" %}</a>
+  </span>
+</div>
+
+{% if data.truncated %}
+<div class="sa-banner" role="status">
+  <strong>{% translate "Window truncated." %}</strong>
+  {% blocktranslate with cap=data.cap reached=data.reached|date:"Y-m-d H:i" %}This page reads at most {{ cap }} events per render, newest first; events before {{ reached }} are not counted.{% endblocktranslate %}
+</div>
+{% endif %}
+
+<div class="sa-kpis">
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.events }}</div><div class="sa-kpi-label">{% translate "Events" %}</div></div>
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.users }}</div><div class="sa-kpi-label">{% translate "Signed-in users" %}</div></div>
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.devices }}</div><div class="sa-kpi-label">{% translate "Devices (anonymous ids)" %}</div></div>
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.sessions }}</div><div class="sa-kpi-label">{% translate "Sessions" %}</div></div>
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.duplicates }}</div><div class="sa-kpi-label">{% translate "Duplicate event ids (not counted)" %}</div></div>
+</div>
+
+<div class="sa-grid">
+
+<section class="sa-card sa-wide">
+  <h2>{% translate "Ingestion health" %}</h2>
+  <table>
+    <thead><tr><th>{% translate "Source" %}</th><th>{% translate "Last event" %}</th><th class="sa-num">{% translate "Last hour" %}</th><th class="sa-num">{% translate "In window" %}</th></tr></thead>
+    <tbody>
+    {% for row in data.sources %}
+      <tr><td><code>{{ row.source }}</code></td><td>{{ row.last_event|date:"Y-m-d H:i:s" }} <span class="sa-meta">({% blocktranslate with ago=row.last_event|timesince:data.end %}{{ ago }} ago{% endblocktranslate %})</span></td><td class="sa-num">{{ row.last_hour }}</td><td class="sa-num">{{ row.events }}</td></tr>
+    {% empty %}
+      <tr><td colspan="4" class="sa-empty">{% translate "No events in this window." %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <div class="sa-grid sa-subgrid">
+    <div>
+      <h2>{% translate "Unregistered event names" %}</h2>
+      <table>
+        <tbody>
+        {% for row in data.unregistered %}<tr><td><code>{{ row.name }}</code></td><td class="sa-num">{{ row.count }}</td></tr>
+        {% empty %}<tr><td class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <h2>{% translate "Rejected by reason" %}</h2>
+      <table>
+        <tbody>
+        {% for row in data.refusals %}<tr><td><code>{{ row.reason }}</code></td><td><code>{{ row.source }}</code></td><td class="sa-num">{{ row.count }}</td></tr>
+        {% empty %}<tr><td class="sa-empty">{% translate "None." %}</td></tr>{% endfor %}
+        </tbody>
+      </table>
+      <p class="sa-note">{% translate "Counted per event (props, PII, timestamps, registry) and per refused request (write key, shape, size, rate). A 429 from a throttle in front of this service is not seen here." %}</p>
+    </div>
+  </div>
+</section>
+
+<section class="sa-card sa-wide">
+  <h2>{% translate "Events per day" %}</h2>
+  <svg class="sa-chart" viewBox="0 0 {{ events_chart.w }} {{ events_chart.h }}" role="img" aria-label="{% translate 'Events per day' %}">
+    {% for tick in events_chart.axis %}<line class="sa-grid-line" x1="{{ events_chart.left }}" x2="{{ events_chart.right }}" y1="{{ tick.y }}" y2="{{ tick.y }}"/><text x="{{ events_chart.left|add:'-6' }}" y="{{ tick.y }}" text-anchor="end" dominant-baseline="middle">{{ tick.text }}</text>{% endfor %}
+    {% for bar in events_chart.bars %}<rect class="sa-bar" x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.w }}" height="{{ bar.h }}" rx="2"><title>{{ bar.title }}</title></rect>{% endfor %}
+    {% for label in events_chart.labels %}<text x="{{ label.x }}" y="{{ events_chart.label_y }}" text-anchor="middle">{{ label.text }}</text>{% endfor %}
+  </svg>
+</section>
+
+<section class="sa-card sa-wide">
+  <h2>{% translate "Active per day" %}</h2>
+  <div class="sa-legend">{% for key, label in series %}<span><span class="sa-swatch sa-{{ key }}"></span>{{ label }}</span>{% endfor %}</div>
+  <svg class="sa-chart" viewBox="0 0 {{ active_chart.w }} {{ active_chart.h }}" role="img" aria-label="{% translate 'Active per day' %}">
+    {% for tick in active_chart.axis %}<line class="sa-grid-line" x1="{{ active_chart.left }}" x2="{{ active_chart.right }}" y1="{{ tick.y }}" y2="{{ tick.y }}"/><text x="{{ active_chart.left|add:'-6' }}" y="{{ tick.y }}" text-anchor="end" dominant-baseline="middle">{{ tick.text }}</text>{% endfor %}
+    {% for bar in active_chart.bars %}<rect class="sa-{{ bar.series }}" x="{{ bar.x }}" y="{{ bar.y }}" width="{{ bar.w }}" height="{{ bar.h }}" rx="1"><title>{{ bar.title }}</title></rect>{% endfor %}
+    {% for label in active_chart.labels %}<text x="{{ label.x }}" y="{{ active_chart.label_y }}" text-anchor="middle">{{ label.text }}</text>{% endfor %}
+  </svg>
+  <details>
+    <summary class="sa-meta">{% translate "Table" %}</summary>
+    <table>
+      <thead><tr><th>{% translate "Day" %}</th><th class="sa-num">{% translate "Events" %}</th>{% for key, label in series %}<th class="sa-num">{{ label }}</th>{% endfor %}</tr></thead>
+      <tbody>{% for row in data.days %}<tr><td>{{ row.day|date:"Y-m-d" }}</td><td class="sa-num">{{ row.events }}</td><td class="sa-num">{{ row.users }}</td><td class="sa-num">{{ row.devices }}</td><td class="sa-num">{{ row.sessions }}</td></tr>{% endfor %}</tbody>
+    </table>
+  </details>
+</section>
+
+<section class="sa-card">
+  <h2>{% translate "Top events" %}</h2>
+  <table>
+    <thead><tr><th>{% translate "Event" %}</th><th class="sa-num">{% translate "Count" %}</th><th class="sa-num">{% translate "Subjects" %}</th><th class="sa-num">{% translate "Share" %}</th></tr></thead>
+    <tbody>
+    {% for row in data.top_events %}<tr><td><code>{{ row.name }}</code> <span class="sa-meta">{{ row.sources }}</span></td><td class="sa-num">{{ row.count }}</td><td class="sa-num">{{ row.subjects }}</td><td class="sa-num">{% widthratio row.share 1 100 %}%</td></tr>
+    {% empty %}<tr><td colspan="4" class="sa-empty">{% translate "No events in this window." %}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="sa-card">
+  <h2>{% translate "Top pages" %}</h2>
+  <table>
+    <thead><tr><th>{% translate "Page" %}</th><th>{% translate "Source" %}</th><th class="sa-num">{% translate "Views" %}</th></tr></thead>
+    <tbody>
+    {% for row in data.top_pages %}<tr><td><code>{{ row.name }}</code></td><td><code>{{ row.source }}</code></td><td class="sa-num">{{ row.count }}</td></tr>
+    {% empty %}<tr><td colspan="3" class="sa-empty">{% translate "No page views in this window." %}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="sa-card">
+  <h2>{% translate "Clients" %}</h2>
+  <table>
+    <thead><tr><th>{% translate "Source" %}</th><th>{% translate "Platform" %}</th><th>{% translate "App version" %}</th><th class="sa-num">{% translate "Events" %}</th></tr></thead>
+    <tbody>
+    {% for row in data.platforms %}<tr><td><code>{{ row.source }}</code></td><td>{{ row.platform }}</td><td>{{ row.app_version }}</td><td class="sa-num">{{ row.count }}</td></tr>
+    {% empty %}<tr><td colspan="4" class="sa-empty">{% translate "No events in this window." %}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="sa-card sa-wide">
+  <h2>{% translate "Funnel" %}</h2>
+  <form method="get" class="sa-funnel-form">
+    <input type="hidden" name="window" value="{{ window }}">
+    {% for slot in step_slots %}
+    <div>
+      <label for="sa-step{{ slot.index }}">{% blocktranslate with n=slot.index %}Step {{ n }}{% endblocktranslate %}</label>
+      <select id="sa-step{{ slot.index }}" name="step{{ slot.index }}">
+        <option value="">—</option>
+        {% for name in selectable %}<option value="{{ name }}"{% if name == slot.value %} selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </div>
+    {% endfor %}
+    <div><button type="submit" class="button">{% translate "Show" %}</button></div>
+  </form>
+  {% if saved_funnels %}
+  <form method="get" class="sa-funnel-form">
+    <input type="hidden" name="window" value="{{ window }}">
+    <div>
+      <label for="sa-saved">{% translate "Saved funnel" %}</label>
+      <select id="sa-saved" name="funnel">
+        {% for spec in saved_funnels %}<option value="{{ spec.slug }}"{% if spec.slug == funnel_slug %} selected{% endif %}>{{ spec.title|default:spec.slug }} ({{ spec.steps|length }})</option>{% endfor %}
+      </select>
+    </div>
+    <div><button type="submit" class="button">{% translate "Open" %}</button></div>
+  </form>
+  {% endif %}
+  {% if funnel_error %}<p class="sa-error">{{ funnel_error }}</p>{% endif %}
+  {% if data.funnel %}
+    {% for row in funnel_rows %}
+    <div class="sa-funnel-row">
+      <div><code>{{ row.name }}</code></div>
+      <svg viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true"><rect class="sa-track" x="0" y="0" width="100" height="18" rx="2"/><rect class="sa-fill" x="0" y="0" width="{{ row.width }}" height="18" rx="2"><title>{{ row.count }}</title></rect></svg>
+      <div class="sa-num"><strong>{{ row.count }}</strong> · {{ row.pct_first }}% {% if not forloop.first %}<span class="sa-meta">({% blocktranslate with p=row.pct_prev %}{{ p }}% of previous{% endblocktranslate %})</span>{% endif %}</div>
+    </div>
+    {% endfor %}
+    <p class="sa-note">{% blocktranslate with span=funnel_window_label %}Subjects (signed-in user, else device, else session) who did the steps in order within {{ span }} of their first step, inside the selected window.{% endblocktranslate %}</p>
+    {% if can_save_funnel and not funnel_slug %}
+    <form method="post" class="sa-funnel-form">{% csrf_token %}
+      <input type="hidden" name="window" value="{{ window }}">
+      <input type="hidden" name="query" value="{{ query }}">
+      {% for slot in step_slots %}{% if slot.value %}<input type="hidden" name="step{{ slot.index }}" value="{{ slot.value }}">{% endif %}{% endfor %}
+      <div><label for="sa-name">{% translate "Funnel name" %}</label><input id="sa-name" type="text" name="name" maxlength="200" required></div>
+      <div><button type="submit" class="button">{% translate "Save funnel" %}</button></div>
+    </form>
+    {% endif %}
+  {% else %}
+    <p class="sa-empty">{% translate "Pick two to five declared events, in order." %}</p>
+  {% endif %}
+</section>
+
+</div>
+<p class="sa-note">{% blocktranslate with scanned=data.scanned counted=data.counted %}Read {{ scanned }} rows, counted {{ counted }} after removing repeated event ids. Aggregates only: no per-person rows are shown.{% endblocktranslate %}</p>
+</div>
+{% endblock %}

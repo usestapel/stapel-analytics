@@ -55,6 +55,12 @@ DEFAULTS = {
     # happens at AppConfig.ready() (house law §49 is about the database,
     # but the same discipline keeps boot honest).
     "EVENTS_FILE": None,
+    # Several catalogs, in order: a list of paths to generated events.json
+    # files (one per client: the web app, a native app, ...). Each file is
+    # read like EVENTS_FILE (the {"events": [...]} envelope is unwrapped) and
+    # merged after it, later files over earlier ones, all UNDER `EVENTS`.
+    # analytics.E002 names every file that cannot be read.
+    "EVENTS_FILES": [],
     # What an unregistered event name does. "warn" (default) stores it and
     # marks the row `unregistered` — analytics-standard §3 is explicit that
     # events are never LOST to validation; "reject" refuses it at ingest;
@@ -95,6 +101,25 @@ DEFAULTS = {
     # How far BEHIND the server clock a client timestamp may be before the
     # event is refused as a replay of an ancient offline buffer.
     "MAX_EVENT_AGE_SECONDS": 604800,
+    # Per-client-IP rate limit of the ingest endpoint, as a DRF rate string
+    # ("120/min", "10/s"). None = no throttle (the default: a host that
+    # limits at its edge needs nothing here). The IP is read through
+    # stapel_core.security.proxy.client_ip and lives only in the cache key
+    # for the rate window; nothing is persisted. A refused request answers
+    # 429 and is counted under the reason "rate" in INGEST_STATS_STREAM.
+    "INGEST_THROTTLE_RATE": None,
+    # Event-store stream that receives ingest refusal counters:
+    # {"source", "reason", "count"} rows, coalesced per process, no payloads,
+    # no IPs, no subject ids. Purged with RETENTION_DAYS like the main stream.
+    # None = do not record refusals.
+    "INGEST_STATS_STREAM": "analytics.ingest",
+    # Upper bound, in seconds, on how long an accepted batch (and the refusal
+    # counters) may sit in this process's write buffer: a one-shot timer
+    # flushes the event store's buffer this long after the first buffered
+    # append. 0/None = no timer (the buffer then flushes on size, on a later
+    # append past BUFFER_INTERVAL, on a read in this process, or at exit).
+    # Irrelevant when STAPEL_EVENTSTORE["BUFFER_SYNC"] is on.
+    "FLUSH_TIMER_SECONDS": 5.0,
 
     # ── Privacy (analytics-standard §1.4) ────────────────────────────
     # What a PII-shaped prop VALUE does. "reject" (default) refuses the
@@ -128,6 +153,21 @@ DEFAULTS = {
     # that would exceed it comes back `truncated`, rather than becoming an
     # unbounded table scan somebody triggers from a dashboard.
     "MAX_REPORT_EVENTS": 200000,
+
+    # ── Admin dashboard (dashboard.py, admin.py) ─────────────────────
+    # Register the dashboard in the Django admin. Access additionally needs
+    # is_staff and the permission analytics.view_analyticsdashboard.
+    "DASHBOARD_ENABLED": True,
+    # Hard cap on the rows one dashboard render reads from the stream,
+    # newest first. Past it the oldest part of the window is not counted and
+    # the page says so ("window truncated").
+    "DASHBOARD_MAX_EVENTS": 200000,
+    # Rows per store page during the dashboard pass.
+    "DASHBOARD_PAGE_SIZE": 5000,
+    # Seconds a computed dashboard is cached (per window + funnel steps).
+    "DASHBOARD_CACHE_SECONDS": 300,
+    # Rows shown in the top-events / top-pages / platform tables.
+    "DASHBOARD_TOP_N": 20,
 
     # ── Funnels ──────────────────────────────────────────────────────
     # Funnels DECLARED by the project spec (analytics-standard §4):

@@ -22,7 +22,10 @@ different store, there is exactly one file to read.
 """
 from __future__ import annotations
 
+import atexit
 import logging
+import os
+import threading
 from datetime import datetime
 from typing import Iterable, Iterator, Mapping
 
@@ -80,6 +83,7 @@ def append(events: Iterable) -> int:
     if not rows:
         return 0
     eventstore.append_batch(rows)
+    schedule_flush()
     return len(rows)
 
 
@@ -95,20 +99,25 @@ def iter_events(
     time_range: tuple[datetime | None, datetime | None] | None = None,
     filters: Mapping[str, object] | None = None,
     limit: int | None = None,
+    reverse: bool = False,
+    page_size: int | None = None,
+    stream: str | None = None,
 ) -> Iterator[dict]:
     """Walk stored rows oldest-first, paging through the store's cursor.
 
     Yields the raw payload dict with ``ts`` injected — the shape every
     consumer here (funnels, erasure, re-fan-out) actually wants. *limit*
     caps the total number of rows walked so a report can never become an
-    unbounded scan triggered from a dashboard.
+    unbounded scan triggered from a dashboard. ``reverse`` walks newest
+    first, so a capped walk drops the OLDEST rows of the range. ``stream``
+    reads another stream of this module (the ingest counters).
     """
     from stapel_core import eventstore
 
     from .conf import analytics_settings
 
-    stream = stream_name()
-    page_size = int(analytics_settings.QUERY_PAGE_SIZE or 1000)
+    stream = stream or stream_name()
+    page_size = int(page_size or analytics_settings.QUERY_PAGE_SIZE or 1000)
     seen = 0
     cursor = None
     while True:
@@ -119,8 +128,9 @@ def iter_events(
             stream,
             after=cursor,
             limit=remaining,
-            time_range=time_range,
+            time_range=_narrowed(time_range, cursor, reverse),
             filters=filters,
+            reverse=reverse,
         )
         for event in page.events:
             row = dict(event.payload or {})
@@ -130,6 +140,30 @@ def iter_events(
         if not page.has_more:
             return
         cursor = page.cursor
+
+
+def _narrowed(time_range, cursor, reverse: bool):
+    """The time range of the next page, tightened to the cursor.
+
+    The store's keyset condition (``ts < c.ts OR (ts = c.ts AND id < c.id)``)
+    is an OR, which PostgreSQL applies as a FILTER on the ``(stream, ts, id)``
+    index scan rather than as a range bound: page k re-reads every row of
+    pages 1..k-1 and a long walk turns quadratic (measured: 64 s for a
+    one-million-row walk, 3.5 s for 220 000). Repeating the cursor time as an
+    inclusive range bound turns it into an index condition; the OR then only
+    breaks ties at that one timestamp. Same rows, same order.
+    """
+    if cursor is None:
+        return time_range
+    from datetime import timedelta
+
+    start, end = time_range or (None, None)
+    if reverse:
+        # The range end is exclusive; one microsecond past the cursor keeps
+        # the rows that share its timestamp for the tie-break.
+        bound = cursor.ts + timedelta(microseconds=1)
+        return (start, bound if end is None or bound < end else end)
+    return (cursor.ts if start is None or cursor.ts > start else start, end)
 
 
 def rollup(
@@ -154,6 +188,7 @@ def purge(
     *,
     older_than: datetime | None = None,
     filters: Mapping[str, object] | None = None,
+    stream: str | None = None,
 ) -> int:
     """Delete rows — retention (``older_than``) or erasure (``filters``).
 
@@ -163,7 +198,9 @@ def purge(
     """
     from stapel_core import eventstore
 
-    return eventstore.purge(stream_name(), older_than=older_than, filters=filters)
+    return eventstore.purge(
+        stream or stream_name(), older_than=older_than, filters=filters
+    )
 
 
 def rekey_subject(*, from_user_hash: str, to_user_hash: str) -> int:
@@ -194,6 +231,148 @@ def rekey_subject(*, from_user_hash: str, to_user_hash: str) -> int:
     )
 
 
+# ── Ingest refusal counters ──────────────────────────────────────────
+#
+# A refused batch or event leaves nothing in the analytics stream, so the
+# receipt the client got was the only record of it. These counters are that
+# record: (source, reason) -> count, coalesced in this process and written
+# as one row per key to INGEST_STATS_STREAM. No payload, no IP, no subject.
+
+_stats_lock = threading.Lock()
+_stats_pending: dict[tuple[str, str], int] = {}
+_atexit_registered = False
+
+
+def stats_stream_name() -> str | None:
+    """The stream refusal counters go to, or ``None`` when recording is off."""
+    from .conf import analytics_settings
+
+    name = analytics_settings.INGEST_STATS_STREAM
+    return str(name) if name else None
+
+
+def record_refusal(source: str, reason: str, count: int = 1) -> None:
+    """Count *count* refusals of *reason* for *source*.
+
+    Coalesced: a flood of refused requests becomes one row per
+    (source, reason) per flush, not one row per request.
+    """
+    global _atexit_registered
+
+    if count <= 0 or stats_stream_name() is None:
+        return
+    key = (str(source or "unknown")[:200], str(reason or "unknown")[:100])
+    with _stats_lock:
+        _stats_pending[key] = _stats_pending.get(key, 0) + int(count)
+        if not _atexit_registered:
+            # Registered after the event store's own atexit flush, so it runs
+            # before it (LIFO) and its rows are still written at exit.
+            from stapel_core import eventstore  # noqa: F401
+
+            atexit.register(flush_refusals)
+            _atexit_registered = True
+    if _buffer_sync():
+        flush_refusals()
+    else:
+        schedule_flush()
+
+
+def flush_refusals() -> int:
+    """Move the coalesced counters into the event store; return rows written."""
+    from django.utils import timezone
+    from stapel_core import eventstore
+
+    stream = stats_stream_name()
+    with _stats_lock:
+        pending = dict(_stats_pending)
+        _stats_pending.clear()
+    if not pending or stream is None:
+        return 0
+    now = timezone.now()
+    rows = [
+        eventstore.Event(
+            stream=stream,
+            payload={"source": source, "reason": reason, "count": count},
+            ts=now,
+        )
+        for (source, reason), count in sorted(pending.items())
+    ]
+    eventstore.append_batch(rows)
+    return len(rows)
+
+
+# ── Bounded buffer residence ─────────────────────────────────────────
+#
+# The event store's buffer flushes on size, on a later append past its
+# interval, on a read, or at exit. A lone batch in a quiet worker would wait
+# for the next of those; the timer below bounds that wait to
+# FLUSH_TIMER_SECONDS. The loss window on a killed worker (SIGKILL, OOM) is
+# what is buffered at that moment: at most FLUSH_TIMER_SECONDS of accepted
+# events in that process. BUFFER_SYNC makes it zero.
+
+_timer_lock = threading.Lock()
+_timer: threading.Timer | None = None
+_timer_pid: int | None = None
+
+
+def _buffer_sync() -> bool:
+    from stapel_core.eventstore.conf import eventstore_settings
+
+    return bool(eventstore_settings.BUFFER_SYNC)
+
+
+def _flush_delay() -> float:
+    from .conf import analytics_settings
+
+    try:
+        return float(analytics_settings.FLUSH_TIMER_SECONDS or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def schedule_flush() -> bool:
+    """Arm the one-shot flush timer unless one is pending; True if armed."""
+    global _timer, _timer_pid
+
+    if _buffer_sync():
+        return False
+    delay = _flush_delay()
+    if delay <= 0:
+        return False
+    pid = os.getpid()
+    with _timer_lock:
+        # A timer object inherited across fork() never fires in the child.
+        if _timer is not None and _timer_pid == pid and _timer.is_alive():
+            return False
+        _timer = threading.Timer(delay, _timer_flush)
+        _timer.daemon = True
+        _timer_pid = pid
+        _timer.start()
+    return True
+
+
+def _timer_flush() -> None:
+    """Timer body: write counters and the buffer, then drop this thread's
+    database connection (a timer thread is not a request thread, nothing
+    else would close it)."""
+    global _timer
+
+    from django.db import connections
+    from stapel_core import eventstore
+
+    # Disarm first: an append that lands while this flush runs arms a fresh
+    # timer instead of trusting one that is already past its flush.
+    with _timer_lock:
+        _timer = None
+    try:
+        flush_refusals()
+        eventstore.flush()
+    except Exception:
+        logger.exception("analytics: timed flush of the event buffer failed")
+    finally:
+        connections.close_all()
+
+
 def uses_default_backend() -> bool:
     """Whether the analytics stream resolves to the built-in Postgres store.
 
@@ -215,6 +394,10 @@ def uses_default_backend() -> bool:
 __all__ = [
     "append",
     "flush",
+    "flush_refusals",
+    "record_refusal",
+    "schedule_flush",
+    "stats_stream_name",
     "iter_events",
     "purge",
     "rollup",
