@@ -196,10 +196,76 @@ def append_unique(events) -> tuple[list, list]:
     if all(key is None for key in keys) or not claim_table_ready():
         append(events)
         return events, []
-    result = eventstore.append_unique(rows, keys)
-    if any(key is None for key in keys):
-        schedule_flush()  # the keyless events went through the buffer
-    return [events[i] for i in result.stored], [events[i] for i in result.duplicates]
+    # TRANSITION(0.11.0): events whose 0.10.0 clear-format claim is still held.
+    legacy = legacy_claimed(stream, events, keys)
+    live = [i for i in range(len(events)) if i not in legacy]
+    stored: list[int] = []
+    duplicates: set[int] = set(legacy)
+    if live:
+        live_keys = [keys[i] for i in live]
+        result = eventstore.append_unique([rows[i] for i in live], live_keys)
+        stored = [live[i] for i in result.stored]
+        duplicates.update(live[i] for i in result.duplicates)
+        if any(key is None for key in live_keys):
+            schedule_flush()  # the keyless events went through the buffer
+    return [events[i] for i in stored], [events[i] for i in sorted(duplicates)]
+
+
+def _claim_model_and_alias():
+    from django.db import router
+    from stapel_core.django.eventstore.models import EventIdClaim
+
+    return EventIdClaim, router.db_for_write(EventIdClaim) or "default"
+
+
+def legacy_claimed(stream, events, keys) -> set[int]:
+    """Indexes of events whose 0.10.0 claim (the key in clear) is still held.
+
+    TRANSITION(0.11.0): remove this function, its call in
+    :func:`append_unique`, ``ingest.legacy_dedupe_key`` and
+    ``NormalizedEvent.legacy_dedupe_key`` together with
+    ``analytics_purge_clear_claims`` and ``analytics.W019`` once the claims
+    written by 0.10.0 have aged out (``CLAIM_RETENTION_DAYS``).
+
+    One existence query per batch, read-only, inside the ingest transaction.
+    An event found here is a duplicate and is not claimed again under the
+    digest: the old row already lives as long as a new one would.
+    """
+    wanted: dict[tuple[str, str], list[int]] = {}
+    for index, (event, key) in enumerate(zip(events, keys)):
+        if key is None:
+            continue
+        legacy = event.legacy_dedupe_key()
+        if legacy is not None:
+            wanted.setdefault(legacy, []).append(index)
+    if not wanted:
+        return set()
+    model, alias = _claim_model_and_alias()
+    held = set(
+        model.objects.using(alias)
+        .filter(stream=stream, event_id__in={key for _, key in wanted})
+        .values_list("source", "event_id")
+    )
+    return {index for legacy, indexes in wanted.items() if legacy in held for index in indexes}
+
+
+def clear_claims(stream: str | None = None):
+    """Queryset of this stream's claims still in the pre-0.10.1 clear format.
+
+    Digests start with ``h:``; server ids (``g:``) hold no personal data and
+    are left to age out. What remains is ``a<len>:<anon>:<id>`` and
+    ``s<len>:<session>:<id>``, the rows that hold an emitter id in clear.
+    Goes through core's ``EventIdClaim`` model (its documented ``stream`` and
+    ``event_id`` columns, no raw SQL, no table name): core has no key-scoped
+    delete, and ``prune_claims`` takes only a cutoff for all streams.
+    """
+    model, alias = _claim_model_and_alias()
+    return (
+        model.objects.using(alias)
+        .filter(stream=stream or stream_name())
+        .exclude(event_id__startswith="h:")
+        .exclude(event_id__startswith="g:")
+    )
 
 
 def is_serialization_failure(exc: BaseException) -> bool:
