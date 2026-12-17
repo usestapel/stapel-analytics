@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.10.1] — unreleased
+## [0.10.1] — 2026-12-17
 
 Patch. No migration of this package. Privacy fix to 0.10.0's write-time
 de-duplication; the wire and the receipt are unchanged.
