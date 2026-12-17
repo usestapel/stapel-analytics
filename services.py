@@ -165,6 +165,7 @@ def track(
     source: str | None = None,
     kind: str = "track",
     ts=None,
+    event_id: str | None = None,
 ) -> dict:
     """Record ONE server-side event — ``analytics.track`` for server modules.
 
@@ -175,6 +176,10 @@ def track(
 
     Same registry and same PII guard as HTTP ingest — an app-layer module
     that could bypass either would be the hole the guard exists to close.
+
+    ``event_id`` is a GLOBALLY unique id of the fact being recorded (an
+    outbox event id): a redelivery of the same fact is then stored once.
+    Without it every call is stored.
     """
     from django.utils import timezone
 
@@ -206,9 +211,15 @@ def track(
         session_id=session_id,
         source=str(source or analytics_settings.SERVER_SOURCE or "server"),
         unregistered=unregistered,
+        event_id=str(event_id) if event_id else None,
+        global_id=bool(event_id),
     )
-    _persist([event])
-    return {"accepted": 1, "unregistered": unregistered}
+    stored, duplicates = _persist([event])
+    return {
+        "accepted": len(stored),
+        "unregistered": unregistered,
+        "duplicate": bool(duplicates),
+    }
 
 
 # ── Funnel authoring ─────────────────────────────────────────────────

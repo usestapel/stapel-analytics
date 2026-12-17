@@ -267,9 +267,15 @@ class TestIdentity:
         assert events[0].session_id == "s-2"
 
     @override_settings(STAPEL_ANALYTICS={**DECLARED, "MAX_ID_LENGTH": 4})
-    def test_an_overlong_id_is_truncated_not_refused(self):
-        events, _ = normalize_batch(_batch(_event(anon_id="0123456789")))
+    def test_an_overlong_anon_id_is_truncated_not_refused(self):
+        events, _ = normalize_batch(_batch(_event(anon_id="0123456789", id="e1")))
         assert events[0].anon_id == "0123"
+
+    @override_settings(STAPEL_ANALYTICS={**DECLARED, "MAX_ID_LENGTH": 4})
+    def test_an_overlong_event_id_is_refused_not_truncated(self):
+        events, rejections = normalize_batch(_batch(_event(id="0123456789")))
+        assert events == []
+        assert [r.reason for r in rejections] == ["id_too_long"]
 
     def test_the_facade_event_id_is_kept(self):
         events, _ = normalize_batch(_batch(_event(id="1755-7")))

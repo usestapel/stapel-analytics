@@ -15,6 +15,7 @@
   "error.400.analytics_event_unregistered": "Событие отсутствует в реестре событий",
   "error.400.analytics_event_missing_name": "У события нет имени",
   "error.400.analytics_event_name_too_long": "Имя события слишком длинное",
+  "error.400.analytics_event_id_too_long": "Идентификатор события слишком длинный",
   "error.400.analytics_event_unknown_kind": "Неизвестный тип события",
   "error.400.analytics_event_shape": "Событие должно быть объектом",
   "error.400.analytics_event_props_shape": "Свойства события должны быть JSON-объектом",

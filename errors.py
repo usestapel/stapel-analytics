@@ -89,6 +89,7 @@ REJECTION_KEYS = {
     "props_too_large": "error.400.analytics_event_props_too_large",
     "invalid_ts": "error.400.analytics_event_invalid_ts",
     "too_old": "error.400.analytics_event_too_old",
+    "id_too_long": "error.400.analytics_event_id_too_long",
 }
 
 STAPEL_ANALYTICS_EVENT_ERRORS = {
@@ -96,6 +97,7 @@ STAPEL_ANALYTICS_EVENT_ERRORS = {
     "error.400.analytics_event_unregistered": "The event is not in the event registry",
     "error.400.analytics_event_missing_name": "The event carries no name",
     "error.400.analytics_event_name_too_long": "The event name is too long",
+    "error.400.analytics_event_id_too_long": "The event id is too long",
     "error.400.analytics_event_unknown_kind": "Unknown event kind",
     "error.400.analytics_event_shape": "The event must be an object",
     "error.400.analytics_event_props_shape": "Event properties must be a JSON object",

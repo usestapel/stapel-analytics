@@ -12,8 +12,12 @@ surface). No migration of this package. Requires stapel-core 0.99.3
 ### Added
 
 - **Write-time de-duplication of re-sent events** (`DEDUPE_EVENT_IDS`,
-  default on, env `DEDUPE_EVENT_IDS`). An event whose `(source, event_id)`
-  the stream already holds is not stored again. The answer stays 202; the
+  default on, env `DEDUPE_EVENT_IDS`). An event the stream already holds —
+  same source, same emitter (anon id, else session id), same id — is not
+  stored again. Client ids are unique per installation only (the native
+  hub mints `<ms>-<seq>`), so the emitter is part of the key; an event with
+  an id but neither anon nor session id is not de-duplicated. A key past
+  255 characters is hashed, never truncated. The answer stays 202; the
   receipt gains `duplicate` (count) and `duplicates` (`[{index, name}]`),
   and `accepted` counts the events stored now. A duplicate is not a
   refusal: it is not in `rejected`, not in the refusal counters, and not
@@ -28,12 +32,21 @@ surface). No migration of this package. Requires stapel-core 0.99.3
   the dashboard shows them as "Re-sent events dropped at ingest" next to
   "Duplicate event ids", which keeps de-duplicating rows stored before the
   upgrade at read time.
+- **Server ids.** `track(event_id=…)` and the comm function's `event_id`
+  take a globally unique id of the fact; the comm bridge passes the
+  originating outbox event id, so a redelivered bridged action is stored
+  once. `track()` returns `duplicate` too.
+- **`analytics.W018`**: de-duplication is on and core's claim migration is
+  not applied. The ingest then appends without de-duplication (one error
+  log per process) instead of answering 500.
 - **`analytics.W017`**: de-duplication is on and
   `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` is shorter than
   `MAX_EVENT_AGE_SECONDS`.
 - `docs/schema.json` / `docs/schema.v2.json`: `IngestReceipt.duplicate`,
-  `IngestReceipt.duplicates`. The `@stapel/analytics` client reads any 2xx
-  as delivered, so no client release is needed.
+  `IngestReceipt.duplicates`. The `@stapel/analytics` web client reads any
+  2xx as delivered; the native collector decodes with `WireJson`
+  (`ignoreUnknownKeys = true`), so the new fields are ignored there: no
+  client release is needed.
 
 ### Changed
 
@@ -49,17 +62,26 @@ surface). No migration of this package. Requires stapel-core 0.99.3
 
 ### Fixed
 
+- **The dashboard's read-time duplicate pass undercounted across
+  installations**: it collapsed rows by `(source, event_id)`, so two
+  devices that minted the same id counted once. It now uses the write-time
+  key (source, emitter, id).
+- **An event id longer than `MAX_ID_LENGTH` is refused (`id_too_long`)**
+  instead of cut: two ids sharing their first 128 characters became one.
 - **The wheel no longer ships `stapel_analytics/conftest.py`.** The repo
   root is the package, so the test harness was installed as a module; it
   moved to `tests/conftest.py`, which is not packaged.
 
 ### Upgrade notes
 
+- **Order:** apply stapel-core's migrations (`stapel_eventstore.0002`)
+  with or before this release, and schedule core's `sweep_eventstore` (it
+  prunes the claims; unscheduled, the claim table grows without bound).
+  Deployed before the migration, ingest keeps working without
+  de-duplication and `analytics.W018` says so.
+
 - Rows stored twice before the upgrade stay until retention removes them
   (no backfill); the dashboard's read-time pass still skips them.
-- A deployment must run stapel-core's migrations (`stapel_eventstore.0002`)
-  and its `sweep_eventstore` (which prunes the claims) once it is on the
-  core that ships them.
 
 ## [0.9.0] — 2026-12-17
 

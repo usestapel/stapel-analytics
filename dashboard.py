@@ -120,6 +120,7 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
     from django.utils import timezone
 
     from .funnels import _count_steps, _rate
+    from .ingest import dedupe_key
     from .store import iter_events
 
     started = time.monotonic()
@@ -170,9 +171,13 @@ def compute(window: str = DEFAULT_WINDOW, funnel_steps=None, *, now=None,
         ts = row.get("ts")
         reached = ts
         source = str(row.get("source") or "-")
-        event_id = row.get("event_id")
-        if event_id:
-            key = (source, event_id)
+        key = dedupe_key(
+            source=row.get("source"),
+            event_id=row.get("event_id"),
+            anon_id=row.get("anon_id"),
+            session_id=row.get("session_id"),
+        )
+        if key is not None:
             if key in seen_ids:
                 duplicates += 1
                 continue

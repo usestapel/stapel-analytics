@@ -707,8 +707,43 @@ def check_claim_retention(app_configs, **kwargs):
     )]
 
 
+@checks.register(checks.Tags.compatibility)
+def check_claim_migration(app_configs, **kwargs):
+    """W018 — de-duplication is on and core's claim table is not migrated.
+
+    The ingest still works (it appends without de-duplication and logs an
+    error once per process), so nothing else looks wrong: re-sent events are
+    stored again until ``manage.py migrate`` runs.
+    """
+    from .store import dedupe_enabled
+
+    if not dedupe_enabled():
+        return []
+    from django.db import DatabaseError, connections, router
+
+    try:
+        from django.db.migrations.recorder import MigrationRecorder
+        from stapel_core.django.eventstore.models import EventIdClaim
+
+        alias = router.db_for_write(EventIdClaim) or "default"
+        applied = MigrationRecorder(connections[alias]).applied_migrations()
+    except (ImportError, DatabaseError, Exception):  # noqa: B014 — never break boot
+        return []
+    if ("stapel_eventstore", "0002_eventidclaim") in applied:
+        return []
+    return [checks.Warning(
+        "write-time de-duplication is on but stapel-core's migration "
+        "stapel_eventstore.0002_eventidclaim is not applied: re-sent events "
+        "are stored again (logged once per process).",
+        hint="Run `manage.py migrate stapel_eventstore`, or set "
+             "STAPEL_ANALYTICS['DEDUPE_EVENT_IDS'] = False.",
+        id="analytics.W018",
+    )]
+
+
 __all__ = [
     "check_adapters",
+    "check_claim_migration",
     "check_claim_retention",
     "check_attribution_middleware",
     "check_bridge_targets",

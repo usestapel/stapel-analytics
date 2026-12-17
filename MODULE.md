@@ -227,13 +227,29 @@ one a native client generator reads), emitted by `make contract`.
 **A re-sent event is a success, not a refusal** (0.10.0). Clients deliver at
 least once: a batch whose answer was lost (network error after the write, a
 page killed with the request in flight) is sent again with the same event
-ids. An event whose `(source, event_id)` the stream already holds is not
-stored again; it is listed under `duplicates` (`index` in the request body,
-`name`) and counted in `duplicate`, and the answer is still 202. `accepted`
-counts the events stored now. The id is the event's `event_id` or the
-facade's `id`; the source is the event's `source` or the batch's. The same
-id from another source is another event. Events without an id (server-side
-producers, old clients) are stored as before. Duplicates are not fanned out
+ids. An event already stored is not stored again; it is listed under
+`duplicates` (`index` in the request body, `name`) and counted in
+`duplicate`, and the answer is still 202. `accepted` counts the events
+stored now.
+
+**What "the same event" means** (`ingest.dedupe_key`): the same source,
+the same emitter and the same id. The id is the event's `event_id` or the
+facade's `id`; the source is the event's `source` or the batch's; the
+emitter is the event's anon id, else its session id (per-event or the
+batch's). Client ids are assumed unique only **per installation** — the
+native hub mints `"<epoch ms>-<seq>"` with a counter that restarts, so two
+devices emitting in one millisecond share an id, and scoping by the emitter
+keeps both events. An event with an id but neither anon nor session id is
+**not de-duplicated** (stored every time). The composed key is
+`a<len>:<anon>:<id>` / `s<len>:<session>:<id>`, hashed (`h:<sha256 hex>`)
+when it would exceed the claim table's 255 characters — never truncated.
+Server-side `track(event_id=…)` and the comm bridge (which passes
+`action:<type>:<outbox event id>`) use a globally unique id with no emitter
+scope (`g:<id>`), so an outbox redelivery of a bridged action is stored
+once; `track()` without `event_id` stores every call. An event id longer
+than `MAX_ID_LENGTH` is refused with the reason `id_too_long` (it used to
+be cut, which could merge two ids into one). The same key drives the
+dashboard's read-time pass. Duplicates are not fanned out
 (§8) and are not refusal counters; they have their own counter (§11).
 
 Mechanism: stapel-core's `eventstore.append_unique` (core ≥ the release
@@ -252,7 +268,11 @@ as `too_old` unless its timestamp was replaced by server time (a client
 clock ahead of the server), in which case it is stored again.
 `DEDUPE_EVENT_IDS = False` switches it off. On a stapel-core without
 `append_unique` the package keeps the 0.9 behaviour (every copy stored)
-and never fails. Rows stored twice before the upgrade stay; the dashboard
+and never fails. Deployed before core's migration
+`stapel_eventstore.0002_eventidclaim`: the claim table is looked up
+(cached once found), a missing table logs one error per process and the
+batch is appended without de-duplication (`analytics.W018` warns at
+boot); the table appearing later takes effect without a restart. Rows stored twice before the upgrade stay; the dashboard
 still skips them at read time (§11).
 
 Partial acceptance is deliberate. The facade retries a batch until its ladder
@@ -262,7 +282,7 @@ write key) is a real 4xx — that one IS the caller's request being wrong.
 
 Rejection reasons: `pii`, `unregistered`, `missing_name`, `name_too_long`,
 `unknown_kind`, `not_an_object`, `props_not_an_object`,
-`props_not_serializable`, `props_too_large`, `invalid_ts`, `too_old`. Each
+`props_not_serializable`, `props_too_large`, `invalid_ts`, `too_old`, `id_too_long`. Each
 maps to an i18n key (`stapel_analytics.errors.REJECTION_KEYS`).
 
 ### The legacy alias
@@ -1034,6 +1054,7 @@ CODE, so they are never readable from an environment variable.
 | `analytics.W013` | Warning | `ATTRIBUTION_COOKIE['NAME']` is set and `AttributionCookieMiddleware` is not in `MIDDLEWARE` |
 | `analytics.W015` | Warning | the host set `DASHBOARD_ENABLED` itself (settings dict, flat setting or environment) and no event is declared: the funnel builder is empty and every track counts as unregistered. With the default value W001 alone reports the missing catalog (its hint names the dashboard) |
 | `analytics.W016` | Warning | `check --deploy` only: `REQUIRE_WRITE_KEY` is off; silent when `REQUIRE_WRITE_KEY` is on or the stapel-core posture declares the `prototype` stage. New in 0.9.0: a deployment running `check --deploy --fail-level WARNING` fails until it sets write keys. Silent, like W010, when the collector is not mounted |
+| `analytics.W018` | Warning | write-time de-duplication is on and stapel-core's migration `stapel_eventstore.0002_eventidclaim` is not applied (ingest appends without de-duplication until it is) |
 | `analytics.W017` | Warning | write-time de-duplication is on and `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` is shorter than `MAX_EVENT_AGE_SECONDS` (a re-send arriving in between is stored twice) |
 
 ---
@@ -1216,7 +1237,9 @@ walk of the window (`DASHBOARD_PAGE_SIZE` rows per keyset page), capped at
 `DASHBOARD_MAX_EVENTS` rows, every tile computed from that walk in Python.
 A capped walk drops the OLDEST part of the window and the page shows a
 "window truncated" banner naming the cut-off time. Duplicate event ids are
-removed at read time by `(source, event_id)`: since 0.10.0 the ingest drops
+removed at read time by the same key as at write time (source, emitter,
+id — §4; before 0.10.0 it was `(source, event_id)`, which collapsed two
+installations sharing an id into one): since 0.10.0 the ingest drops
 them at write time (§4), so the read-time pass only catches rows stored
 before that (or with `DEDUPE_EVENT_IDS` off) and is removable once they age
 out. A second, small walk reads the refusal counters and the write-time

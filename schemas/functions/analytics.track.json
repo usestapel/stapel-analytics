@@ -11,7 +11,8 @@
     "user_hash":  { "type": "string" },
     "anon_id":    { "type": "string" },
     "session_id": { "type": "string" },
-    "source":     { "type": "string" }
+    "source":     { "type": "string" },
+    "event_id":   { "type": "string", "maxLength": 255, "description": "Globally unique id of the fact (an outbox event id): a redelivery with the same id is stored once." }
   },
   "additionalProperties": false
 }

@@ -100,6 +100,53 @@ def dedupe_available() -> bool:
     return callable(getattr(eventstore, "append_unique", None))
 
 
+_claims_ready = False
+_claims_missing_logged = False
+
+
+def claim_table_ready() -> bool:
+    """Whether stapel-core's claim table exists in its database.
+
+    Code can be deployed before ``stapel_eventstore.0002`` is applied. The
+    claim would then fail INSIDE the ingest transaction, and on PostgreSQL a
+    failed statement poisons the transaction, so the error cannot be caught
+    and recovered from in place. The table is looked up instead (one catalog
+    query, until it is found once per process — a positive answer is
+    cached, a negative one is asked again on the next batch so a migration
+    applied later takes effect without a restart). Missing: logged loudly
+    once per process, and the batch is appended without de-duplication.
+    """
+    global _claims_ready, _claims_missing_logged
+
+    if _claims_ready:
+        return True
+    from django.db import DatabaseError, connections, router
+
+    try:
+        from stapel_core.django.eventstore.models import EventIdClaim
+    except ImportError:  # pragma: no cover - a core without the model
+        return False
+    alias = router.db_for_write(EventIdClaim) or "default"
+    connection = connections[alias]
+    try:
+        with connection.cursor() as cursor:
+            tables = connection.introspection.table_names(cursor)
+    except DatabaseError:  # pragma: no cover - the append will report it
+        return False
+    if EventIdClaim._meta.db_table in tables:
+        _claims_ready = True
+        return True
+    if not _claims_missing_logged:
+        _claims_missing_logged = True
+        logger.error(
+            "analytics: the event id claim table %r does not exist (migration "
+            "stapel_eventstore.0002_eventidclaim not applied) — re-sent "
+            "events are stored again until `manage.py migrate` runs",
+            EventIdClaim._meta.db_table,
+        )
+    return False
+
+
 def dedupe_enabled() -> bool:
     """``DEDUPE_EVENT_IDS`` is on and the store can do it."""
     from .conf import analytics_settings
@@ -134,10 +181,10 @@ def append_unique(events) -> tuple[list, list]:
         eventstore.Event(stream=stream, payload=event.payload(), ts=event.ts)
         for event in events
     ]
-    keys = [
-        (event.source, event.event_id) if event.event_id and event.source else None
-        for event in events
-    ]
+    keys = [event.dedupe_key() for event in events]
+    if all(key is None for key in keys) or not claim_table_ready():
+        append(events)
+        return events, []
     result = eventstore.append_unique(rows, keys)
     if any(key is None for key in keys):
         schedule_flush()  # the keyless events went through the buffer

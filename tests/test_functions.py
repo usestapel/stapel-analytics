@@ -27,7 +27,7 @@ def _declared(settings):
 class TestTrackFunction:
     def test_it_records(self):
         assert call("analytics.track", {"name": "a.b"}) == {
-            "accepted": 1, "unregistered": False
+            "accepted": 1, "unregistered": False, "duplicate": False
         }
 
     def test_props_travel(self):
