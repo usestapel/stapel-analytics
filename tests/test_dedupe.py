@@ -25,6 +25,7 @@ DECLARED = {"EVENTS": {"a.b": {"description": "x"}, "c.d": {"description": "y"}}
 INGEST = "/analytics/api/v1/events"
 LEGACY = "/analytics/api/events"
 REAL_CORE = store.dedupe_available()
+REAL_CLAIM_TABLE_READY = store.claim_table_ready
 
 
 @dataclass
@@ -533,3 +534,68 @@ def test_w018_when_the_claim_migration_is_not_applied(real_core):
         app="stapel_eventstore", name="0002_eventidclaim"
     ).delete()
     assert [m.id for m in checks.check_claim_migration(None)] == ["analytics.W018"]
+
+
+# ── the claim-table lookup itself (any core) ─────────────────────────
+
+
+def _fake_claim_model(monkeypatch, table):
+    from types import SimpleNamespace
+
+    from stapel_core.django.eventstore import models
+
+    fake = type("EventIdClaim", (), {"_meta": SimpleNamespace(db_table=table)})
+    monkeypatch.setattr(models, "EventIdClaim", fake, raising=False)
+    monkeypatch.setattr(store, "claim_table_ready", REAL_CLAIM_TABLE_READY)
+    monkeypatch.setattr(store, "_claims_ready", False)
+    monkeypatch.setattr(store, "_claims_missing_logged", False)
+
+
+@pytest.mark.django_db
+def test_the_claim_table_lookup_logs_once_and_caches_only_success(monkeypatch, caplog):
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    with caplog.at_level("ERROR", logger="stapel_analytics.store"):
+        assert store.claim_table_ready() is False
+        assert store.claim_table_ready() is False
+    assert len([r for r in caplog.records if "claim table" in r.getMessage()]) == 1
+    _fake_claim_model(monkeypatch, "stapel_eventstore_eventrecord")  # a table that exists
+    assert store.claim_table_ready() is True
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    monkeypatch.setattr(store, "_claims_ready", True)
+    assert store.claim_table_ready() is True  # cached: no lookup once found
+
+
+@pytest.mark.django_db
+def test_a_batch_falls_back_when_the_table_is_missing(monkeypatch):
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    body = {"anon_id": "dev-A", "events": [_event("e1")]}
+    services.record_batch(body)
+    assert services.record_batch(body)["accepted"] == 1
+    assert len(list(store.iter_events())) == 2
+
+
+@pytest.mark.django_db
+def test_w018_reads_the_migration_record(monkeypatch):
+    from django.db.migrations.recorder import MigrationRecorder
+
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    MigrationRecorder.Migration.objects.filter(
+        app="stapel_eventstore", name="0002_eventidclaim"
+    ).delete()
+    assert [m.id for m in checks.check_claim_migration(None)] == ["analytics.W018"]
+    MigrationRecorder.Migration.objects.create(app="stapel_eventstore", name="0002_eventidclaim")
+    assert checks.check_claim_migration(None) == []
+    settings_off = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+    from django.test import override_settings
+
+    with override_settings(STAPEL_ANALYTICS=settings_off):
+        assert checks.check_claim_migration(None) == []
+
+
+def test_w017_reads_core_retention(monkeypatch):
+    from stapel_core.eventstore.conf import eventstore_settings
+
+    monkeypatch.setattr(eventstore_settings, "CLAIM_RETENTION_DAYS", 3, raising=False)
+    assert [m.id for m in checks.check_claim_retention(None)] == ["analytics.W017"]
+    monkeypatch.setattr(eventstore_settings, "CLAIM_RETENTION_DAYS", 7, raising=False)
+    assert checks.check_claim_retention(None) == []
