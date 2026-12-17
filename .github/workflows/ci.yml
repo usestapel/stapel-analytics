@@ -97,7 +97,7 @@ jobs:
     # The suite again on PostgreSQL 16: SQLite neither enforces the
     # foreign keys nor plans the keyset walk the way production does, and
     # the threaded timer tests need a database that threads share.
-    # conftest.py switches on STAPEL_TEST_DB=postgres (users app migrated,
+    # tests/conftest.py switches on STAPEL_TEST_DB=postgres (users app migrated,
     # not synced).
     runs-on: ubuntu-latest
     services:
