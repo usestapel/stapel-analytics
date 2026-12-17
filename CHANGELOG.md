@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.9.0] — Unreleased
+## [0.9.0] — 2026-12-17
 
 Minor. One migration, `analytics.0007`: a proxy model (no table) that creates
 the permission `analytics.view_analyticsdashboard`. Requires stapel-core
