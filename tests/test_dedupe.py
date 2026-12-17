@@ -1,8 +1,8 @@
 """Write-time de-duplication of re-sent events (``DEDUPE_EVENT_IDS``).
 
 The store half is stapel-core's ``eventstore.append_unique``. On a core that
-has it, every test here runs against it. On an older core (this package's
-floor predates it) the receipt/fan-out/counter tests run against
+has it (this package's floor, 0.107, does), every test here runs against
+it. On an older core installed anyway the receipt/fan-out/counter tests run against
 :class:`StandIn`, an in-process stand-in with the same contract, and the
 tests that are about the store's transaction or its claim table — rollback,
 a crash between claim and append, concurrency, retention — skip; set
@@ -495,6 +495,75 @@ def test_concurrent_identical_batches_store_one_copy(real_core):
     assert sorted(i for _, i in _stored_ids()) == sorted(ids)
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    os.environ.get("STAPEL_TEST_DB", "").lower() != "postgres",
+    reason="needs a real Postgres (isolation levels)",
+)
+@pytest.mark.parametrize("isolation", ["REPEATABLE READ", "SERIALIZABLE"])
+def test_a_resend_racing_the_first_copy_under_strict_isolation_is_a_duplicate(
+    real_core, monkeypatch, isolation
+):
+    """Under REPEATABLE READ / SERIALIZABLE the re-send that waited on the
+    first copy's claims gets a serialization failure (SQLSTATE 40001), not
+    a conflict. The ingest owns its transaction, so it runs it once more:
+    the fresh snapshot sees the committed claims and the re-send is
+    answered as duplicates instead of a 500."""
+    ids = [f"s{n}" for n in range(5)]
+    body = {"anon_id": "dev-A", "events": [_event(i) for i in ids]}
+    first_claimed, release_first = threading.Event(), threading.Event()
+    real_announce = services._announce
+
+    def announce(stored):
+        if threading.current_thread().name == "first":
+            first_claimed.set()
+            assert release_first.wait(20)
+        real_announce(stored)
+
+    monkeypatch.setattr(services, "_announce", announce)
+    receipts, errors = {}, []
+
+    def run(name, session_sql=None):
+        try:
+            if session_sql:
+                with connection.cursor() as cursor:
+                    cursor.execute(session_sql)
+            receipts[name] = services.record_batch(body)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    first = threading.Thread(target=run, args=("first",), name="first")
+    first.start()
+    assert first_claimed.wait(20), errors
+    resend = threading.Thread(
+        target=run,
+        args=("resend", f"SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {isolation}"),
+        name="resend",
+    )
+    resend.start()
+    with connection.cursor() as cursor:  # the re-send waits on the first copy's claims
+        for _ in range(200):
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+            )
+            if cursor.fetchone()[0]:
+                break
+            threading.Event().wait(0.05)
+        else:
+            pytest.fail("the re-send never waited on the first copy's claims")
+    release_first.set()
+    first.join(30)
+    resend.join(30)
+    assert not errors, errors
+    assert receipts["first"]["accepted"] == len(ids)
+    assert receipts["resend"]["accepted"] == 0
+    assert receipts["resend"]["duplicate"] == len(ids)
+    assert sorted(i for _, i in _stored_ids()) == sorted(ids)
+
+
 # ── code deployed before core's claim migration (real core only) ─────
 
 
@@ -599,3 +668,74 @@ def test_w017_reads_core_retention(monkeypatch):
     assert [m.id for m in checks.check_claim_retention(None)] == ["analytics.W017"]
     monkeypatch.setattr(eventstore_settings, "CLAIM_RETENTION_DAYS", 7, raising=False)
     assert checks.check_claim_retention(None) == []
+
+
+# ── the serialization-failure retry, on any engine ───────────────────
+
+
+class _SerializationCause(Exception):
+    sqlstate = "40001"
+
+
+def _claim_failure(sqlstate="40001"):
+    from django.db import OperationalError
+
+    cause = _SerializationCause("could not serialize access")
+    cause.sqlstate = sqlstate
+    error = OperationalError("could not serialize access")
+    error.__cause__ = cause
+    return error
+
+
+def _flaky_append_unique(monkeypatch, failures):
+    """``store.append_unique`` failing its claim ``len(failures)`` times."""
+    calls = []
+    real = store.append_unique
+
+    def flaky(events):
+        calls.append(len(events))
+        if len(calls) <= len(failures):
+            raise failures[len(calls) - 1]
+        return real(events)
+
+    monkeypatch.setattr(store, "append_unique", flaky)
+    return calls
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_serialization_failure_of_the_claim_is_retried_once(monkeypatch):
+    calls = _flaky_append_unique(monkeypatch, [_claim_failure()])
+    receipt = services.record_batch({"anon_id": "dev-A", "events": [_event("r1")]})
+    assert len(calls) == 2
+    assert receipt["accepted"] == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_second_serialization_failure_propagates(monkeypatch):
+    from django.db import OperationalError
+
+    calls = _flaky_append_unique(monkeypatch, [_claim_failure(), _claim_failure()])
+    with pytest.raises(OperationalError):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("r1")]})
+    assert len(calls) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_another_database_error_is_not_retried(monkeypatch):
+    from django.db import OperationalError
+
+    calls = _flaky_append_unique(monkeypatch, [_claim_failure(sqlstate="40P01")])
+    with pytest.raises(OperationalError):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("r1")]})
+    assert len(calls) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_inside_a_callers_transaction_the_failure_is_the_callers(monkeypatch):
+    from django.db import OperationalError, transaction
+
+    calls = _flaky_append_unique(monkeypatch, [_claim_failure()])
+    with pytest.raises(OperationalError):
+        with transaction.atomic():
+            services.record_batch({"anon_id": "dev-A", "events": [_event("r1")]})
+    assert len(calls) == 1

@@ -5,9 +5,9 @@
 Minor: the ingest receipt gains fields and re-sent events are no longer
 stored; both change what a client and the dashboard observe, which is a
 minor under this repo's pre-1.0 semver (a patch here is a fix with no new
-surface). No migration of this package. Requires stapel-core 0.99.3
-(unchanged); write-time de-duplication is active on a stapel-core that ships
-`eventstore.append_unique` (release order: that core first).
+surface). No migration of this package. Requires stapel-core 0.107.0
+(was 0.99.3): the release that ships `eventstore.append_unique` and its claim
+table.
 
 ### Added
 
@@ -55,6 +55,10 @@ surface). No migration of this package. Requires stapel-core 0.99.3
   worker killed before the commit leaves neither and the client's re-send
   is stored). Keyless events keep the buffered path and its
   `FLUSH_TIMER_SECONDS` loss window.
+- **The core floor is `stapel-core>=0.107.0,<1.0`** (was 0.99.3), so
+  de-duplication works for every install; the feature check stays as a
+  safety for an environment that pins an older core anyway (every copy is
+  then stored, as in 0.9).
 - **`analytics.W010` and `analytics.W016` are quiet when no URL routes to
   the collector** (`IngestView` not mounted: a feed-only service, a service
   that records only server-side `track()` calls). Detected by walking the
@@ -68,6 +72,12 @@ surface). No migration of this package. Requires stapel-core 0.99.3
   key (source, emitter, id).
 - **An event id longer than `MAX_ID_LENGTH` is refused (`id_too_long`)**
   instead of cut: two ids sharing their first 128 characters became one.
+- **A re-send racing the first copy under REPEATABLE READ / SERIALIZABLE
+  no longer answers 500.** The claim then fails with a serialization
+  failure (SQLSTATE 40001) instead of seeing the conflict; the ingest
+  transaction is run once more and the re-send is answered as duplicates.
+  Retried only when the ingest owns the transaction and only for a failure
+  of the claim; inside a caller's transaction the error is the caller's.
 - **The wheel no longer ships `stapel_analytics/conftest.py`.** The repo
   root is the package, so the test harness was installed as a module; it
   moved to `tests/conftest.py`, which is not packaged.

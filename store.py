@@ -90,10 +90,11 @@ def append(events: Iterable) -> int:
 def dedupe_available() -> bool:
     """Whether the installed stapel-core can de-duplicate at write time.
 
-    ``eventstore.append_unique`` arrived in a later core than this
-    package's floor. Asked by attribute rather than by version number, so a
-    core that has it is used whatever it is called, and an older one keeps
-    the previous behaviour (every copy stored) instead of failing.
+    ``eventstore.append_unique`` arrived in stapel-core 0.107, which is this
+    package's floor; the check stays as a safety for an environment that
+    installed an older core anyway. Asked by attribute rather than by
+    version number, so such a core keeps the previous behaviour (every copy
+    stored) instead of failing.
     """
     from stapel_core import eventstore
 
@@ -199,6 +200,15 @@ def append_unique(events) -> tuple[list, list]:
     if any(key is None for key in keys):
         schedule_flush()  # the keyless events went through the buffer
     return [events[i] for i in result.stored], [events[i] for i in result.duplicates]
+
+
+def is_serialization_failure(exc: BaseException) -> bool:
+    """Whether a database error is a serialization failure (SQLSTATE 40001)
+    — what a claim raises under REPEATABLE READ / SERIALIZABLE when a
+    concurrent transaction claimed the same id first."""
+    from stapel_core.eventstore.claims import is_serialization_failure as check
+
+    return check(exc)
 
 
 def flush() -> None:
@@ -673,6 +683,7 @@ __all__ = [
     "dedupe_available",
     "dedupe_enabled",
     "flush",
+    "is_serialization_failure",
     "record_duplicates",
     "flush_refusals",
     "record_refusal",

@@ -120,16 +120,39 @@ def _persist(normalized: list) -> tuple[list, list]:
     The ids are claimed in the same transaction (``store.append_unique``),
     so the announcement, and every adapter behind it, carries only the
     events stored now: a duplicate is not fanned out a second time.
+
+    Claims assume READ COMMITTED. Under REPEATABLE READ / SERIALIZABLE a
+    re-send racing the first copy fails its claim with a serialization
+    failure (SQLSTATE 40001) instead of seeing the conflict; the transaction
+    is then run once more, and the fresh snapshot answers duplicates. Only
+    a failure raised by the claim is retried (nothing is buffered before
+    it), and only when this is the outermost transaction: inside a caller's
+    transaction the failure is the caller's.
     """
-    from .store import append_unique
+    from django.db import DatabaseError
+
+    from .store import append_unique, is_serialization_failure
 
     if not normalized:
         return [], []
-    with transaction.atomic():
-        stored, duplicates = append_unique(normalized)
-        if stored:
-            _announce(stored)
-    return stored, duplicates
+    attempts = 1 if transaction.get_connection().in_atomic_block else 2
+    for attempt in range(attempts):
+        claim_failed = False
+        try:
+            with transaction.atomic():
+                try:
+                    stored, duplicates = append_unique(normalized)
+                except DatabaseError as exc:
+                    claim_failed = is_serialization_failure(exc)
+                    raise
+                if stored:
+                    _announce(stored)
+        except DatabaseError:
+            if claim_failed and attempt + 1 < attempts:
+                continue
+            raise
+        return stored, duplicates
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _announce(normalized: list) -> None:
