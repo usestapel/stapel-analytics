@@ -21,7 +21,8 @@ def _declared(settings):
 class TestTrack:
     def test_it_records_one_row(self):
         assert services.track("a.b", {"k": 1}) == {"accepted": 1,
-                                                   "unregistered": False}
+                                                   "unregistered": False,
+                                                   "duplicate": False}
         assert len(list(iter_events())) == 1
 
     def test_the_props_are_stored(self):

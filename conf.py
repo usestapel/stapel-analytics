@@ -101,6 +101,16 @@ DEFAULTS = {
     # How far BEHIND the server clock a client timestamp may be before the
     # event is refused as a replay of an ancient offline buffer.
     "MAX_EVENT_AGE_SECONDS": 604800,
+    # Store an event whose (source, event_id) the stream already holds at
+    # most once. Clients deliver at least once and re-send with the same id
+    # when an answer is lost; the re-send is answered 202 with the event
+    # listed under `duplicates`, and counted (not as a refusal) in
+    # INGEST_STATS_STREAM. Events without an id are always stored. Needs a
+    # stapel-core with `eventstore.append_unique`; on an older core this is
+    # a no-op (every copy stored, as before). Keep it at least as long as
+    # MAX_EVENT_AGE_SECONDS in STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]
+    # (analytics.W017). Env: DEDUPE_EVENT_IDS.
+    "DEDUPE_EVENT_IDS": True,
     # Per-client-IP rate limit of the ingest endpoint, as a DRF rate string
     # ("120/min", "10/s"). None = no throttle (the default: a host that
     # limits at its edge needs nothing here). The IP is read through

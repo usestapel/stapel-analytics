@@ -19,7 +19,6 @@ coverage:
 ignore:
   - "**/migrations/**"
   - "**/tests/**"
-  - "conftest.py"
   - "setup-hooks.sh"
 
 comment:

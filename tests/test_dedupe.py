@@ -1,0 +1,601 @@
+"""Write-time de-duplication of re-sent events (``DEDUPE_EVENT_IDS``).
+
+The store half is stapel-core's ``eventstore.append_unique``. On a core that
+has it, every test here runs against it. On an older core (this package's
+floor predates it) the receipt/fan-out/counter tests run against
+:class:`StandIn`, an in-process stand-in with the same contract, and the
+tests that are about the store's transaction or its claim table — rollback,
+a crash between claim and append, concurrency, retention — skip; set
+``STAPEL_ANALYTICS_REQUIRE_CORE_DEDUPE=1`` to make that skip a failure.
+"""
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+import pytest
+from django.db import connection, connections
+from django.utils import timezone
+
+from stapel_analytics import checks, dashboard, ingest, services, store
+
+DECLARED = {"EVENTS": {"a.b": {"description": "x"}, "c.d": {"description": "y"}}}
+INGEST = "/analytics/api/v1/events"
+LEGACY = "/analytics/api/events"
+REAL_CORE = store.dedupe_available()
+REAL_CLAIM_TABLE_READY = store.claim_table_ready
+
+
+@dataclass
+class _Result:
+    stored: list = field(default_factory=list)
+    duplicates: list = field(default_factory=list)
+
+
+class StandIn:
+    """``eventstore.append_unique``'s contract, for a core that lacks it."""
+
+    def __init__(self):
+        self.claimed: set = set()
+
+    def __call__(self, events, keys, *, now=None):
+        from stapel_core import eventstore
+
+        result = _Result()
+        for index, (event, key) in enumerate(zip(events, keys)):
+            if key is None:
+                result.stored.append(index)
+                continue
+            triple = (event.stream, *key)
+            if triple in self.claimed:
+                result.duplicates.append(index)
+            else:
+                self.claimed.add(triple)
+                result.stored.append(index)
+        eventstore.append_batch([events[i] for i in result.stored])
+        return result
+
+
+@pytest.fixture(autouse=True)
+def _declared(settings):
+    settings.STAPEL_ANALYTICS = dict(DECLARED)
+
+
+@pytest.fixture(autouse=True)
+def append_unique(monkeypatch):
+    """The real core API when installed, the stand-in otherwise."""
+    if REAL_CORE:
+        yield "core"
+        return
+    from stapel_core import eventstore
+
+    monkeypatch.setattr(eventstore, "append_unique", StandIn(), raising=False)
+    # The stand-in keeps its claims in memory: there is no table to look up.
+    monkeypatch.setattr(store, "claim_table_ready", lambda: True)
+    yield "stand-in"
+
+
+@pytest.fixture
+def real_core():
+    if not REAL_CORE:
+        message = ("needs a stapel-core with eventstore.append_unique (the "
+                   "claim table and its transaction are the subject)")
+        if os.environ.get("STAPEL_ANALYTICS_REQUIRE_CORE_DEDUPE"):
+            pytest.fail(message)
+        pytest.skip(message)
+
+
+def _now_ms(delta=timedelta()):
+    return int((timezone.now() + delta).timestamp() * 1000)
+
+
+def _event(eid, name="a.b", **extra):
+    row = {"kind": "track", "name": name, "ts": _now_ms(), "props": {}}
+    if eid is not None:
+        row["id"] = eid
+    row.update(extra)
+    return row
+
+
+def _stored_ids():
+    return sorted(
+        (row.get("source"), row.get("event_id")) for row in store.iter_events()
+    )
+
+
+@pytest.mark.django_db
+class TestReceipt:
+    def test_the_same_batch_twice_stores_one_copy(self, api_client):
+        body = {"anon_id": "dev-A", "events": [_event("e1"), _event("e2", name="c.d")]}
+        first = api_client.post(INGEST, body, format="json")
+        second = api_client.post(INGEST, body, format="json")
+        assert first.status_code == second.status_code == 202
+        assert first.json()["accepted"] == 2 and first.json()["duplicate"] == 0
+        assert second.json()["accepted"] == 0
+        assert second.json()["duplicate"] == 2
+        assert second.json()["duplicates"] == [
+            {"index": 0, "name": "a.b"}, {"index": 1, "name": "c.d"},
+        ]
+        assert second.json()["rejected"] == []
+        assert _stored_ids() == [("web", "e1"), ("web", "e2")]
+
+    def test_a_mixed_batch_stores_only_the_new_events(self):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1")]})
+        result = services.record_batch(
+            {"anon_id": "dev-A", "events": [_event("new"), _event("e1"), _event(None, ts="bad")]}
+        )
+        assert result["accepted"] == 1
+        assert result["duplicates"] == [{"index": 1, "name": "a.b"}]
+        assert [r["index"] for r in result["rejected"]] == [2]
+        assert _stored_ids() == [("web", "e1"), ("web", "new")]
+
+    def test_the_same_id_from_another_source_is_another_event(self):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1", source="ios")]})
+        result = services.record_batch({"anon_id": "dev-A", "events": [_event("e1", source="android")]})
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+        assert _stored_ids() == [("android", "e1"), ("ios", "e1")]
+
+    def test_a_resend_with_another_client_timestamp_is_a_duplicate(self):
+        # The second copy's clock runs ahead and is replaced by server time:
+        # a different ts (the event table's partition key), the same event.
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1", ts=_now_ms(-timedelta(hours=3)))]})
+        result = services.record_batch({"anon_id": "dev-A", "events": [_event("e1", ts=_now_ms(timedelta(days=2)))]})
+        assert result["duplicate"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_the_snake_case_event_id_is_the_same_key(self):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1")]})
+        result = services.record_batch({"anon_id": "dev-A", "events": [_event(None, event_id="e1")]})
+        assert result["duplicate"] == 1
+
+    def test_events_without_an_id_are_stored_as_before(self):
+        body = {"anon_id": "dev-A", "events": [_event(None), _event(None)]}
+        services.record_batch(body)
+        result = services.record_batch(body)
+        assert result["accepted"] == 2 and result["duplicate"] == 0
+        assert len(list(store.iter_events())) == 4
+
+    def test_the_legacy_alias_drops_duplicates_too(self, api_client):
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        api_client.post(LEGACY, body, format="json")
+        second = api_client.post(INGEST, body, format="json")
+        third = api_client.post(LEGACY, body, format="json")
+        assert second.json()["duplicate"] == third.json()["duplicate"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_the_setting_switches_it_off(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        services.record_batch(body)
+        result = services.record_batch(body)
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+        assert len(list(store.iter_events())) == 2
+
+    def test_the_setting_reads_the_environment(self, monkeypatch, settings):
+        settings.STAPEL_ANALYTICS = dict(DECLARED)
+        monkeypatch.setenv("DEDUPE_EVENT_IDS", "false")
+        from stapel_analytics.conf import analytics_settings
+
+        analytics_settings.reload()
+        try:
+            assert store.dedupe_enabled() is False
+        finally:
+            monkeypatch.delenv("DEDUPE_EVENT_IDS")
+            analytics_settings.reload()
+
+
+@pytest.mark.django_db
+class TestInstallationScope:
+    """Client ids are unique per installation only (``<ms>-<seq>``)."""
+
+    def test_two_installations_with_the_same_id_are_both_stored(self):
+        event = _event("1755000000000-1")
+        a = services.record_batch({"anon_id": "dev-A", "events": [event]})
+        b = services.record_batch({"anon_id": "dev-B", "events": [event]})
+        assert a["accepted"] == b["accepted"] == 1
+        assert b["duplicate"] == 0
+        assert sorted(r["anon_id"] for r in store.iter_events()) == ["dev-A", "dev-B"]
+
+    def test_the_same_installation_resending_is_a_duplicate(self):
+        event = _event("1755000000000-1")
+        services.record_batch({"anon_id": "dev-A", "events": [event]})
+        assert services.record_batch({"anon_id": "dev-A", "events": [event]})["duplicate"] == 1
+
+    def test_the_session_id_scopes_an_event_without_an_anon_id(self):
+        event = _event("1755000000000-1")
+        services.record_batch({"session_id": "s-1", "events": [event]})
+        assert services.record_batch({"session_id": "s-1", "events": [event]})["duplicate"] == 1
+        assert services.record_batch({"session_id": "s-2", "events": [event]})["accepted"] == 1
+
+    def test_without_anon_or_session_id_every_copy_is_stored(self):
+        body = {"events": [_event("1755000000000-1")]}
+        services.record_batch(body)
+        result = services.record_batch(body)
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+        assert len(list(store.iter_events())) == 2
+
+    def test_a_composed_key_past_the_claim_width_is_hashed_and_still_dedupes(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "MAX_ID_LENGTH": 200}
+        body = {"anon_id": "a" * 200, "events": [_event("e" * 200)]}
+        source, key = ingest.dedupe_key(source="web", event_id="e" * 200, anon_id="a" * 200)
+        assert key.startswith("h:") and len(key) <= ingest.CLAIM_KEY_LIMIT
+        assert services.record_batch(body)["accepted"] == 1
+        assert services.record_batch(body)["duplicate"] == 1
+        other = {"anon_id": "a" * 200, "events": [_event("e" * 199 + "f")]}
+        assert services.record_batch(other)["accepted"] == 1
+
+    def test_the_key_parts_cannot_run_into_each_other(self):
+        assert ingest.dedupe_key(source="web", event_id="c:d", anon_id="a:b") != \
+            ingest.dedupe_key(source="web", event_id="d", anon_id="a:b:c")
+
+
+@pytest.mark.django_db
+class TestIdLength:
+    def test_an_over_length_id_is_refused_not_truncated(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "MAX_ID_LENGTH": 8}
+        result = services.record_batch(
+            {"anon_id": "dev-A", "events": [_event("12345678"), _event("123456789")]}
+        )
+        assert result["accepted"] == 1
+        assert [(r["index"], r["reason"]) for r in result["rejected"]] == [(1, "id_too_long")]
+
+    def test_ids_sharing_a_long_prefix_stay_two_events(self):
+        prefix = "p" * 127
+        services.record_batch({"anon_id": "dev-A", "events": [_event(prefix + "A")]})
+        result = services.record_batch({"anon_id": "dev-A", "events": [_event(prefix + "B")]})
+        assert result["accepted"] == 1 and result["duplicate"] == 0
+
+    def test_the_rejection_reason_has_an_error_key(self):
+        from stapel_analytics.errors import REJECTION_KEYS
+
+        assert REJECTION_KEYS["id_too_long"] == "error.400.analytics_event_id_too_long"
+
+
+@pytest.mark.django_db
+class TestServerIds:
+    def test_a_redelivered_bridged_action_is_stored_once(self, settings):
+        from types import SimpleNamespace
+
+        from stapel_analytics import actions
+
+        settings.STAPEL_ANALYTICS = {**DECLARED, "COMM_BRIDGE": {"order.paid": "a.b"}}
+        actions.wire_comm_bridge()
+        try:
+            event = SimpleNamespace(event_type="order.paid", event_id="7d1c-uuid",
+                                    payload={"user_id": "u1", "amount": 3})
+            actions._handle_bridged(event)
+            actions._handle_bridged(event)  # the outbox redelivers
+            other = SimpleNamespace(event_type="order.paid", event_id="8e2d-uuid",
+                                    payload={"user_id": "u1", "amount": 3})
+            actions._handle_bridged(other)
+        finally:
+            actions.reset_comm_bridge()
+        rows = list(store.iter_events())
+        assert len(rows) == 2
+        assert {r["source"] for r in rows} == {"server"}
+
+    def test_track_with_an_id_is_idempotent_without_track_ids_unchanged(self):
+        assert services.track("a.b", {}, event_id="fact-1")["accepted"] == 1
+        assert services.track("a.b", {}, event_id="fact-1") == {
+            "accepted": 0, "unregistered": False, "duplicate": True,
+        }
+        services.track("a.b", {})
+        services.track("a.b", {})
+        assert len(list(store.iter_events())) == 3
+
+
+@pytest.mark.django_db
+class TestReadTimeScope:
+    def test_the_dashboard_counts_two_installations_sharing_an_id(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+        event = _event("1755000000000-1")
+        services.record_batch({"anon_id": "dev-A", "events": [event]})
+        services.record_batch({"anon_id": "dev-B", "events": [event]})
+        services.record_batch({"anon_id": "dev-B", "events": [event]})  # a stored re-send
+        data = dashboard.compute("7d")
+        assert data.totals["events"] == 2
+        assert data.duplicates == 1
+
+
+@pytest.mark.django_db
+class TestFanOut:
+    def test_duplicates_are_not_fanned_out(self, recording_adapter):
+        body = {"anon_id": "dev-A", "events": [_event("e1"), _event("e2")]}
+        services.record_batch(body)
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e2"), _event("e3")]})
+        services.record_batch(body)
+        fanned = [e.get("event_id") for call in recording_adapter for e in call["events"]]
+        assert sorted(fanned) == ["e1", "e2", "e3"]
+
+
+@pytest.mark.django_db
+class TestCounters:
+    def test_a_duplicate_is_counted_apart_from_refusals(self):
+        body = {"anon_id": "dev-A", "events": [_event("e1"), _event("e2")]}
+        services.record_batch(body)
+        services.record_batch(body)
+        assert store._stats_pending == {}
+        assert store._dup_pending == {"web": 2}
+        store.flush_refusals()
+        start = timezone.now() - timedelta(hours=1)
+        refusals, truncated, dropped = dashboard._refusals(start, timezone.now(), 100)
+        assert refusals == [] and truncated is False
+        assert dropped == 2
+
+    def test_the_dashboard_tile_shows_write_time_duplicates(self):
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        services.record_batch(body)
+        services.record_batch(body)
+        services.record_batch({"anon_id": "dev-A", "events": [_event("x", ts="bad")]})
+        store.flush_refusals()
+        data = dashboard.compute("7d")
+        assert data.duplicates_dropped == 1
+        assert data.duplicates == 0  # nothing stored twice: read-time pass is idle
+        assert [(r["reason"], r["count"]) for r in data.refusals] == [("invalid_ts", 1)]
+
+    def test_an_unknown_source_is_bounded_like_a_refusal(self):
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1", source="junk-1")]})
+        services.record_batch({"anon_id": "dev-A", "events": [_event("e1", source="junk-1")]})
+        assert store._dup_pending == {"unknown": 1}
+
+
+@pytest.mark.django_db
+class TestOlderCore:
+    def test_without_the_api_every_copy_is_stored_and_nothing_breaks(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.delattr(eventstore, "append_unique", raising=False)
+        assert store.dedupe_available() is False
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        first = services.record_batch(body)
+        second = services.record_batch(body)
+        assert first["accepted"] == second["accepted"] == 1
+        assert second["duplicate"] == 0 and second["duplicates"] == []
+        assert len(list(store.iter_events())) == 2
+        assert checks.check_claim_retention(None) == []
+
+    def test_an_engine_without_claims_stores_as_before(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.setattr(eventstore, "claims_supported", lambda: False, raising=False)
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        services.record_batch(body)
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 2
+
+    def test_inversion_the_guard_is_what_keeps_an_older_core_working(self, monkeypatch):
+        from stapel_core import eventstore
+
+        monkeypatch.delattr(eventstore, "append_unique", raising=False)
+        monkeypatch.setattr(store, "dedupe_available", lambda: True)
+        with pytest.raises(AttributeError):
+            services.record_batch({"anon_id": "dev-A", "events": [_event("e1")]})
+
+
+@pytest.mark.django_db
+class TestChecks:
+    def test_w010_is_quiet_when_the_collector_is_not_mounted(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "REQUIRE_WRITE_KEY": True}
+        assert [m.id for m in checks.check_write_keys(None)] == ["analytics.W010"]
+        settings.ROOT_URLCONF = "stapel_analytics.urls_feed"
+        assert checks.check_write_keys(None) == []
+
+    def test_w016_is_quiet_when_the_collector_is_not_mounted(self, settings):
+        assert [m.id for m in checks.check_write_key_in_production(None)] == ["analytics.W016"]
+        settings.ROOT_URLCONF = "stapel_analytics.urls_feed"
+        assert checks.check_write_key_in_production(None) == []
+
+    def test_w010_sees_the_legacy_alias_alone(self, settings):
+        settings.STAPEL_ANALYTICS = {**DECLARED, "REQUIRE_WRITE_KEY": True}
+        settings.ROOT_URLCONF = __name__
+        assert [m.id for m in checks.check_write_keys(None)] == ["analytics.W010"]
+
+    def test_w017_when_claims_expire_before_events_do(self, settings, real_core):
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": True, "CLAIM_RETENTION_DAYS": 3}
+        assert [m.id for m in checks.check_claim_retention(None)] == ["analytics.W017"]
+        settings.STAPEL_EVENTSTORE = {"BUFFER_SYNC": True}
+        assert checks.check_claim_retention(None) == []
+
+
+def _legacy_only_patterns():
+    from django.urls import path
+
+    from stapel_analytics.views import IngestView
+
+    return [path("api/events", IngestView.as_view())]
+
+
+urlpatterns = _legacy_only_patterns()
+
+
+# ── the store's transaction (real core only) ─────────────────────────
+
+
+class Crash(Exception):
+    pass
+
+
+@pytest.mark.django_db(transaction=True)
+class TestTransaction:
+    def test_a_crash_between_claim_and_append_stores_the_resend(self, real_core, monkeypatch):
+        from stapel_core import eventstore
+
+        def crash(batch):
+            raise Crash()
+
+        monkeypatch.setattr(eventstore, "_flush_batch", crash)
+        body = {"anon_id": "dev-A", "events": [_event("e1"), _event("e2")]}
+        with pytest.raises(Crash):
+            services.record_batch(body)
+        monkeypatch.undo()
+        retry = services.record_batch(body)
+        assert retry["accepted"] == 2 and retry["duplicate"] == 0
+        assert _stored_ids() == [("web", "e1"), ("web", "e2")]
+
+    def test_a_failed_announcement_releases_the_claims(self, real_core, monkeypatch):
+        def fail(normalized):
+            raise Crash()
+
+        monkeypatch.setattr(services, "_announce", fail)
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        with pytest.raises(Crash):
+            services.record_batch(body)
+        monkeypatch.undo()
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 1
+
+    def test_after_the_claim_window_the_same_id_is_accepted_again(self, real_core):
+        from stapel_core import eventstore
+
+        body = {"anon_id": "dev-A", "events": [_event("e1")]}
+        services.record_batch(body)
+        assert services.record_batch(body)["duplicate"] == 1
+        # Documented window: STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"], pruned
+        # by sweep_eventstore. Pruned here as if that window had passed.
+        assert eventstore.prune_claims(older_than=timezone.now() + timedelta(seconds=1)) == 1
+        assert services.record_batch(body)["accepted"] == 1
+        assert len(list(store.iter_events())) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    os.environ.get("STAPEL_TEST_DB", "").lower() != "postgres",
+    reason="needs a real Postgres (concurrent ingest requests)",
+)
+def test_concurrent_identical_batches_store_one_copy(real_core):
+    ids = [f"c{n}" for n in range(40)]
+    body = {"anon_id": "dev-A", "events": [_event(i) for i in ids]}
+    workers = 5
+    barrier = threading.Barrier(workers)
+    receipts, errors = [], []
+    lock = threading.Lock()
+
+    def ingest():
+        try:
+            barrier.wait(10)
+            receipt = services.record_batch(body)
+            with lock:
+                receipts.append(receipt)
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=ingest) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert connection.vendor == "postgresql"
+    assert sum(r["accepted"] for r in receipts) == len(ids)
+    assert sum(r["duplicate"] for r in receipts) == len(ids) * (workers - 1)
+    assert sorted(i for _, i in _stored_ids()) == sorted(ids)
+
+
+# ── code deployed before core's claim migration (real core only) ─────
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_missing_claim_table_falls_back_to_plain_append(real_core, monkeypatch, caplog, api_client):
+    from stapel_core.django.eventstore.models import EventIdClaim
+
+    monkeypatch.setattr(store, "_claims_ready", False)
+    monkeypatch.setattr(store, "_claims_missing_logged", False)
+    with connection.schema_editor() as editor:
+        editor.delete_model(EventIdClaim)
+    try:
+        body = {"anon_id": "dev-A", "events": [_event("m1")]}
+        with caplog.at_level("ERROR", logger="stapel_analytics.store"):
+            first = api_client.post(INGEST, body, format="json")
+            second = api_client.post(INGEST, body, format="json")
+        assert first.status_code == second.status_code == 202
+        assert first.json()["accepted"] == second.json()["accepted"] == 1
+        assert len(list(store.iter_events())) == 2  # stored, not deduped
+        errors = [r for r in caplog.records if "claim table" in r.getMessage()]
+        assert len(errors) == 1  # once per process, loudly
+    finally:
+        with connection.schema_editor() as editor:
+            editor.create_model(EventIdClaim)
+    # Migrated later: no restart needed.
+    body = {"anon_id": "dev-A", "events": [_event("m2")]}
+    services.record_batch(body)
+    assert services.record_batch(body)["duplicate"] == 1
+
+
+@pytest.mark.django_db
+def test_w018_when_the_claim_migration_is_not_applied(real_core):
+    from django.db.migrations.recorder import MigrationRecorder
+
+    assert checks.check_claim_migration(None) == []
+    MigrationRecorder.Migration.objects.filter(
+        app="stapel_eventstore", name="0002_eventidclaim"
+    ).delete()
+    assert [m.id for m in checks.check_claim_migration(None)] == ["analytics.W018"]
+
+
+# ── the claim-table lookup itself (any core) ─────────────────────────
+
+
+def _fake_claim_model(monkeypatch, table):
+    from types import SimpleNamespace
+
+    from stapel_core.django.eventstore import models
+
+    fake = type("EventIdClaim", (), {"_meta": SimpleNamespace(db_table=table)})
+    monkeypatch.setattr(models, "EventIdClaim", fake, raising=False)
+    monkeypatch.setattr(store, "claim_table_ready", REAL_CLAIM_TABLE_READY)
+    monkeypatch.setattr(store, "_claims_ready", False)
+    monkeypatch.setattr(store, "_claims_missing_logged", False)
+
+
+@pytest.mark.django_db
+def test_the_claim_table_lookup_logs_once_and_caches_only_success(monkeypatch, caplog):
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    with caplog.at_level("ERROR", logger="stapel_analytics.store"):
+        assert store.claim_table_ready() is False
+        assert store.claim_table_ready() is False
+    assert len([r for r in caplog.records if "claim table" in r.getMessage()]) == 1
+    _fake_claim_model(monkeypatch, "stapel_eventstore_eventrecord")  # a table that exists
+    assert store.claim_table_ready() is True
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    monkeypatch.setattr(store, "_claims_ready", True)
+    assert store.claim_table_ready() is True  # cached: no lookup once found
+
+
+@pytest.mark.django_db
+def test_a_batch_falls_back_when_the_table_is_missing(monkeypatch):
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    body = {"anon_id": "dev-A", "events": [_event("e1")]}
+    services.record_batch(body)
+    assert services.record_batch(body)["accepted"] == 1
+    assert len(list(store.iter_events())) == 2
+
+
+@pytest.mark.django_db
+def test_w018_reads_the_migration_record(monkeypatch):
+    from django.db.migrations.recorder import MigrationRecorder
+
+    _fake_claim_model(monkeypatch, "no_such_claim_table")
+    MigrationRecorder.Migration.objects.filter(
+        app="stapel_eventstore", name="0002_eventidclaim"
+    ).delete()
+    assert [m.id for m in checks.check_claim_migration(None)] == ["analytics.W018"]
+    MigrationRecorder.Migration.objects.create(app="stapel_eventstore", name="0002_eventidclaim")
+    assert checks.check_claim_migration(None) == []
+    settings_off = {**DECLARED, "DEDUPE_EVENT_IDS": False}
+    from django.test import override_settings
+
+    with override_settings(STAPEL_ANALYTICS=settings_off):
+        assert checks.check_claim_migration(None) == []
+
+
+def test_w017_reads_core_retention(monkeypatch):
+    from stapel_core.eventstore.conf import eventstore_settings
+
+    monkeypatch.setattr(eventstore_settings, "CLAIM_RETENTION_DAYS", 3, raising=False)
+    assert [m.id for m in checks.check_claim_retention(None)] == ["analytics.W017"]
+    monkeypatch.setattr(eventstore_settings, "CLAIM_RETENTION_DAYS", 7, raising=False)
+    assert checks.check_claim_retention(None) == []

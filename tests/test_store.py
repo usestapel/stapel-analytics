@@ -158,7 +158,7 @@ class TestSeamIsolation:
         import pathlib
 
         root = pathlib.Path(__file__).resolve().parent.parent
-        allowed = {"store.py", "conftest.py", "_codegen_settings.py", "checks.py"}
+        allowed = {"store.py", "_codegen_settings.py", "checks.py"}
         offenders = []
         for path in sorted(root.glob("*.py")):
             if path.name in allowed:

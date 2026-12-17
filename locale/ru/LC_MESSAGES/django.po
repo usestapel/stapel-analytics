@@ -125,6 +125,9 @@ msgstr "Устройства (анонимные id)"
 msgid "Duplicate event ids (not counted)"
 msgstr "Повторные id событий (не учтены)"
 
+msgid "Re-sent events dropped at ingest"
+msgstr "Повторные отправки, отброшенные при приёме"
+
 msgid "Ingestion health"
 msgstr "Состояние приёма"
 

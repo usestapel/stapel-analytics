@@ -87,6 +87,120 @@ def append(events: Iterable) -> int:
     return len(rows)
 
 
+def dedupe_available() -> bool:
+    """Whether the installed stapel-core can de-duplicate at write time.
+
+    ``eventstore.append_unique`` arrived in a later core than this
+    package's floor. Asked by attribute rather than by version number, so a
+    core that has it is used whatever it is called, and an older one keeps
+    the previous behaviour (every copy stored) instead of failing.
+    """
+    from stapel_core import eventstore
+
+    return callable(getattr(eventstore, "append_unique", None))
+
+
+_claims_ready = False
+_claims_missing_logged = False
+
+
+def claim_table_ready() -> bool:
+    """Whether stapel-core's claim table exists in its database.
+
+    Code can be deployed before ``stapel_eventstore.0002`` is applied. The
+    claim would then fail INSIDE the ingest transaction, and on PostgreSQL a
+    failed statement poisons the transaction, so the error cannot be caught
+    and recovered from in place. The table is looked up instead (one catalog
+    query, until it is found once per process — a positive answer is
+    cached, a negative one is asked again on the next batch so a migration
+    applied later takes effect without a restart). Missing: logged loudly
+    once per process, and the batch is appended without de-duplication.
+    """
+    global _claims_ready, _claims_missing_logged
+
+    if _claims_ready:
+        return True
+    from django.db import DatabaseError, connections, router
+
+    try:
+        from stapel_core.django.eventstore.models import EventIdClaim
+    except ImportError:  # pragma: no cover - a core without the model
+        return False
+    alias = router.db_for_write(EventIdClaim) or "default"
+    connection = connections[alias]
+    try:
+        with connection.cursor() as cursor:
+            tables = connection.introspection.table_names(cursor)
+    except DatabaseError:  # pragma: no cover - the append will report it
+        return False
+    if EventIdClaim._meta.db_table in tables:
+        _claims_ready = True
+        return True
+    if not _claims_missing_logged:
+        _claims_missing_logged = True
+        logger.error(
+            "analytics: the event id claim table %r does not exist (migration "
+            "stapel_eventstore.0002_eventidclaim not applied) — re-sent "
+            "events are stored again until `manage.py migrate` runs",
+            EventIdClaim._meta.db_table,
+        )
+    return False
+
+
+def dedupe_enabled() -> bool:
+    """``DEDUPE_EVENT_IDS`` is on and the store can do it here.
+
+    "Here" is the database engine: claims need PostgreSQL or SQLite 3.35+
+    (``eventstore.claims_supported``, core's ``stapel_eventstore.W001``).
+    On any other engine the ingest stores every copy rather than failing.
+    """
+    from .conf import analytics_settings
+
+    if not (bool(analytics_settings.DEDUPE_EVENT_IDS) and dedupe_available()):
+        return False
+    from stapel_core import eventstore
+
+    supported = getattr(eventstore, "claims_supported", None)
+    return True if supported is None else bool(supported())
+
+
+def append_unique(events) -> tuple[list, list]:
+    """Append normalized events, skipping already stored event ids.
+
+    Returns ``(stored, duplicates)`` — the events written now and the ones
+    whose ``(source, event_id)`` the stream already holds (or that repeat an
+    earlier event of the batch). Events without an ``event_id`` are always
+    stored. Call it inside the ingest transaction: the store claims the ids
+    and writes the new events in that transaction, so a crash before the
+    commit leaves neither claim nor row and the client's re-send is stored.
+
+    With ``DEDUPE_EVENT_IDS`` off, or on a stapel-core without
+    ``append_unique``, every event is appended through the buffer as before
+    and none is a duplicate.
+    """
+    from stapel_core import eventstore
+
+    events = list(events)
+    if not events:
+        return [], []
+    if not dedupe_enabled():
+        append(events)
+        return events, []
+    stream = stream_name()
+    rows = [
+        eventstore.Event(stream=stream, payload=event.payload(), ts=event.ts)
+        for event in events
+    ]
+    keys = [event.dedupe_key() for event in events]
+    if all(key is None for key in keys) or not claim_table_ready():
+        append(events)
+        return events, []
+    result = eventstore.append_unique(rows, keys)
+    if any(key is None for key in keys):
+        schedule_flush()  # the keyless events went through the buffer
+    return [events[i] for i in result.stored], [events[i] for i in result.duplicates]
+
+
 def flush() -> None:
     """Force-persist buffered appends (tests, management commands)."""
     from stapel_core import eventstore
@@ -318,6 +432,36 @@ def record_refusal(source: str, reason: str, count: int = 1) -> None:
     _schedule_refusal_flush()
 
 
+#: ``kind`` of a counter row that counts write-time duplicates. Rows without
+#: it are refusals; a duplicate is not a refusal (the client's re-send
+#: succeeded) and is never summed with them.
+DUPLICATE_KIND = "duplicate"
+
+_dup_pending: dict[str, int] = {}
+
+
+def record_duplicates(source: str, count: int = 1) -> None:
+    """Count *count* events of *source* dropped as already stored.
+
+    Same coalescing, timer and bounded source names as the refusal
+    counters, in a separate tally: one row per source per flush window,
+    ``{"source", "kind": "duplicate", "count"}``.
+    """
+    global _atexit_registered
+
+    if count <= 0 or stats_stream_name() is None:
+        return
+    source, _ = refusal_key(source, DUPLICATE_KIND)
+    with _stats_lock:
+        _dup_pending[source] = _dup_pending.get(source, 0) + int(count)
+        if not _atexit_registered:
+            from stapel_core import eventstore  # noqa: F401
+
+            atexit.register(flush_refusals)
+            _atexit_registered = True
+    _schedule_refusal_flush()
+
+
 def _refusal_delay() -> float:
     delay = _flush_delay()
     return delay if delay > 0 else DEFAULT_REFUSAL_FLUSH_SECONDS
@@ -371,7 +515,9 @@ def flush_refusals() -> int:
     with _stats_lock:
         pending = dict(_stats_pending)
         _stats_pending.clear()
-    if not pending or stream is None:
+        duplicates = dict(_dup_pending)
+        _dup_pending.clear()
+    if not (pending or duplicates) or stream is None:
         return 0
     now = timezone.now()
     rows = [
@@ -382,6 +528,14 @@ def flush_refusals() -> int:
         )
         for (source, reason), count in sorted(pending.items())
     ]
+    rows.extend(
+        eventstore.Event(
+            stream=stream,
+            payload={"source": source, "kind": DUPLICATE_KIND, "count": count},
+            ts=now,
+        )
+        for source, count in sorted(duplicates.items())
+    )
     eventstore.append_batch(rows)
     return len(rows)
 
@@ -396,6 +550,7 @@ def reset_refusals() -> None:
         timer.cancel()
     with _stats_lock:
         _stats_pending.clear()
+        _dup_pending.clear()
 
 
 # ── Bounded buffer residence ─────────────────────────────────────────
@@ -483,6 +638,7 @@ def _after_fork_in_child() -> None:
     _stats_lock = threading.Lock()
     _timer_lock = threading.Lock()
     _stats_pending.clear()
+    _dup_pending.clear()
     _timer = None
     _timer_pid = None
     _refusal_timer = None
@@ -513,7 +669,11 @@ def uses_default_backend() -> bool:
 
 __all__ = [
     "append",
+    "append_unique",
+    "dedupe_available",
+    "dedupe_enabled",
     "flush",
+    "record_duplicates",
     "flush_refusals",
     "record_refusal",
     "refusal_key",

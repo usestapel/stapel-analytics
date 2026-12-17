@@ -215,11 +215,11 @@ class TestTruncationBoundary:
         for i in range(3):
             store.record_refusal("web", f"reason{i}")
         store.flush_refusals()
-        _, truncated = dashboard._refusals(start, timezone.now(), 3)
+        _, truncated, _ = dashboard._refusals(start, timezone.now(), 3)
         assert truncated is False
         store.record_refusal("web", "reason3")
         store.flush_refusals()
-        rows, truncated = dashboard._refusals(start, timezone.now(), 3)
+        rows, truncated, _ = dashboard._refusals(start, timezone.now(), 3)
         assert truncated is True and len(rows) == 3
 
 

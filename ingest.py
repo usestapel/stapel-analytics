@@ -41,6 +41,7 @@ the whole point of the layer is to be the record.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -61,6 +62,55 @@ REGISTERED_KINDS = ("track",)
 
 #: The batch-level ``context`` keys stored on each event, in this order.
 CONTEXT_KEYS = ("platform", "app_version", "os_version", "locale", "sdk")
+
+
+#: Widest key part the event store's claim table holds
+#: (``stapel_core.eventstore.claims.MAX_KEY_LENGTH``). A composed key past it
+#: is hashed, never truncated: two truncated keys would merge two events.
+CLAIM_KEY_LIMIT = 255
+
+
+def _fit(value: str) -> str:
+    if len(value) <= CLAIM_KEY_LIMIT:
+        return value
+    return "h:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def dedupe_key(
+    *,
+    source,
+    event_id,
+    anon_id=None,
+    session_id=None,
+    global_id: bool = False,
+) -> tuple[str, str] | None:
+    """The ``(source, key)`` an event is de-duplicated on, or ``None``.
+
+    Client event ids are only unique PER INSTALLATION: the native hub mints
+    ``"<epoch ms>-<seq>"`` with a counter that restarts at 0, so two devices
+    produce the same id the moment they emit in the same millisecond. The
+    key therefore scopes the id to the emitter: the anon id, else the
+    session id (``a<len>:<anon>:<id>`` / ``s<len>:<session>:<id>``; the
+    length prefix keeps the parts from running into each other). An event
+    with neither is not de-duplicated — it is stored every time, as before.
+    An id the SERVER minted from a globally unique value (an outbox event
+    id, ``global_id``) needs no scope: ``g:<id>``. Used for the write-time
+    claim and for the dashboard's read-time pass alike, so both agree on
+    what "the same event" means (the read-time pass sees no ``global_id``:
+    server events are de-duplicated at write time only).
+    """
+    if not event_id or not source:
+        return None
+    event_id = str(event_id)
+    if global_id:
+        key = f"g:{event_id}"
+    elif anon_id:
+        key = f"a{len(str(anon_id))}:{anon_id}:{event_id}"
+    elif session_id:
+        key = f"s{len(str(session_id))}:{session_id}:{event_id}"
+    else:
+        return None
+    return _fit(str(source)), _fit(key)
 
 
 class IngestRefused(Exception):
@@ -93,6 +143,22 @@ class NormalizedEvent:
     event_id: str | None = None
     unregistered: bool = False
     context: dict = field(default_factory=dict)
+    #: Position in the ingest body (the receipt names duplicates by it).
+    #: Not stored.
+    index: int | None = None
+    #: ``event_id`` was minted by the server from a globally unique value
+    #: (an outbox event id): it de-duplicates without an emitter scope. Not
+    #: stored — such events are de-duplicated at write time only.
+    global_id: bool = False
+
+    def dedupe_key(self) -> tuple[str, str] | None:
+        return dedupe_key(
+            source=self.source,
+            event_id=self.event_id,
+            anon_id=self.anon_id,
+            session_id=self.session_id,
+            global_id=self.global_id,
+        )
 
     def payload(self) -> dict:
         """The event-store payload — the row as it is queried and erased.
@@ -360,6 +426,14 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
             rejections.append(Rejection(index, name, "invalid_ts"))
             continue
 
+        raw_id = _pick(raw, "event_id", "id")
+        if raw_id is not None and len(str(raw_id)) > max_id:
+            # Refused, not cut: two ids sharing their first MAX_ID_LENGTH
+            # characters would turn into one, and the second event would be
+            # dropped as a duplicate of the first.
+            rejections.append(Rejection(index, name, "id_too_long", str(max_id)))
+            continue
+
         unregistered = False
         if kind in REGISTERED_KINDS and mode != "off" and not is_registered(name):
             if mode == "reject":
@@ -387,6 +461,7 @@ def normalize_batch(body: dict, *, default_source: str | None = None):
                 event_id=_clean_id(_pick(raw, "event_id", "id"), max_id),
                 unregistered=unregistered,
                 context=dict(batch_context),
+                index=index,
             )
         )
 

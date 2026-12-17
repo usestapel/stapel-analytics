@@ -41,6 +41,7 @@
   <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.devices }}</div><div class="sa-kpi-label">{% translate "Devices (anonymous ids)" %}</div></div>
   <div class="sa-kpi"><div class="sa-kpi-value">{{ data.totals.sessions }}</div><div class="sa-kpi-label">{% translate "Sessions" %}</div></div>
   <div class="sa-kpi"><div class="sa-kpi-value">{{ data.duplicates }}</div><div class="sa-kpi-label">{% translate "Duplicate event ids (not counted)" %}</div></div>
+  <div class="sa-kpi"><div class="sa-kpi-value">{{ data.duplicates_dropped }}</div><div class="sa-kpi-label">{% translate "Re-sent events dropped at ingest" %}</div></div>
 </div>
 
 <div class="sa-grid">

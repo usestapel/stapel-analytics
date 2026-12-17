@@ -19,8 +19,10 @@ def track(payload):
     """Record one server-side event.
 
     Input: ``{"name": str, "props"?: object, "user_id"?, "user_hash"?,
-    "anon_id"?, "session_id"?, "source"?}``.
-    Output: ``{"accepted": int, "unregistered": bool}``.
+    "anon_id"?, "session_id"?, "source"?, "event_id"?}``.
+    Output: ``{"accepted": int, "unregistered": bool, "duplicate": bool}``
+    (``event_id``: a globally unique id of the fact; a redelivery carrying
+    it is stored once and answers ``accepted: 0, duplicate: true``).
 
     The same registry check and the same PII guard as HTTP ingest — a comm
     caller that could bypass either would be the hole the guard exists to
@@ -36,6 +38,7 @@ def track(payload):
         anon_id=payload.get("anon_id"),
         session_id=payload.get("session_id"),
         source=payload.get("source"),
+        event_id=payload.get("event_id"),
     )
 
 

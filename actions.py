@@ -201,6 +201,12 @@ def _handle_bridged(event):
         user_hash=identity["user_hash"],
         anon_id=identity["anon_id"],
         session_id=identity["session_id"],
+        # The outbox redelivers at least once; its event id names the fact,
+        # so a redelivery is stored once.
+        event_id=(
+            f"action:{event.event_type}:{event.event_id}"
+            if getattr(event, "event_id", None) else None
+        ),
     )
 
 

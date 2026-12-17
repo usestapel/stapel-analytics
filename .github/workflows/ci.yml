@@ -97,7 +97,7 @@ jobs:
     # The suite again on PostgreSQL 16: SQLite neither enforces the
     # foreign keys nor plans the keyset walk the way production does, and
     # the threaded timer tests need a database that threads share.
-    # conftest.py switches on STAPEL_TEST_DB=postgres (users app migrated,
+    # tests/conftest.py switches on STAPEL_TEST_DB=postgres (users app migrated,
     # not synced).
     runs-on: ubuntu-latest
     services:
@@ -207,6 +207,12 @@ jobs:
         run: pip install pytest pytest-django pytest-cov "stapel-tools>=0.84.0,<1"
 
       - name: Tests with coverage
+        # Armed: the write-time de-duplication tests whose subject is core's
+        # claim table (eventstore.append_unique) fail here instead of
+        # skipping, so this job is where the integration is proven between a
+        # core merge and its release.
+        env:
+          STAPEL_ANALYTICS_REQUIRE_CORE_DEDUPE: "1"
         run: |
           pytest tests/ \
             --cov=stapel_analytics \

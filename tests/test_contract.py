@@ -191,6 +191,14 @@ class TestPackaging:
             "google-ads" in dep for dep in config["project"]["dependencies"]
         )
 
+    def test_no_pytest_conftest_in_the_package_root(self):
+        """Every ``.py`` in the repo root is a module of the wheel (the root
+        IS the package). A conftest there shipped as
+        ``stapel_analytics.conftest`` and set Django settings on import; the
+        harness lives in ``tests/conftest.py``, which is not packaged."""
+        assert not (ROOT / "conftest.py").exists()
+        assert (ROOT / "tests" / "conftest.py").exists()
+
     def test_the_core_floor_is_declared(self):
         import tomllib
 

@@ -19,6 +19,14 @@
     "owner": "stapel_analytics"
   },
   {
+    "code": "error.400.analytics_event_id_too_long",
+    "status": 400,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "The event id is too long",
+    "owner": "stapel_analytics"
+  },
+  {
     "code": "error.400.analytics_event_invalid_ts",
     "status": 400,
     "params": [],

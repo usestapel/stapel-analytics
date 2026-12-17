@@ -15,6 +15,7 @@
   "error.400.analytics_event_unregistered": "El evento no está en el registro de eventos",
   "error.400.analytics_event_missing_name": "El evento no tiene nombre",
   "error.400.analytics_event_name_too_long": "El nombre del evento es demasiado largo",
+  "error.400.analytics_event_id_too_long": "El identificador del evento es demasiado largo",
   "error.400.analytics_event_unknown_kind": "Tipo de evento desconocido",
   "error.400.analytics_event_shape": "El evento debe ser un objeto",
   "error.400.analytics_event_props_shape": "Las propiedades del evento deben ser un objeto JSON",

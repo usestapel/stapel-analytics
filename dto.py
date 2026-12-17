@@ -17,6 +17,11 @@ class IngestReceipt:
     rejected: List[dict] = field(default_factory=list)
     unregistered: List[str] = field(default_factory=list)
     source: str = ""
+    #: Events not stored because their ``(source, event_id)`` already is —
+    #: a client re-send. Not a refusal: the client treats them as delivered.
+    duplicate: int = 0
+    #: ``[{index, name}]`` of those events, by position in the request body.
+    duplicates: List[dict] = field(default_factory=list)
 
 
 @dataclass

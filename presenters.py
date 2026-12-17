@@ -113,6 +113,8 @@ class ReceiptPresenter:
             rejected=list(result.get("rejected") or []),
             unregistered=list(result.get("unregistered") or []),
             source=str(result.get("source") or ""),
+            duplicate=int(result.get("duplicate") or 0),
+            duplicates=list(result.get("duplicates") or []),
         )
 
 
